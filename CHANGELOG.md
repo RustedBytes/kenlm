@@ -3,7 +3,7 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-26
 
 - The license is LGPL-2.1-or-later, like that of KenLM. Versions 0.1.0 and 0.1.1
   were released under MIT.
@@ -37,5 +37,6 @@ First release, on crates.io and GitHub.
   Android libraries.
 - Command-line tools `lmplz`, `build_binary`, `query` and others.
 
+[0.2.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.2.0
 [0.1.1]: https://github.com/RustedBytes/kenlm/releases/tag/v0.1.1
 [0.1.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.1.0
