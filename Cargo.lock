@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kenlm-build",
  "kenlm-core",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-build"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kenlm-core",
  "log",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bzip2",
  "flate2",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-filter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kenlm-core",
  "log",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-interpolate"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kenlm-core",
  "log",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-mobile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jni",
  "kenlm-core",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "kenlm-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kenlm-core",
  "pyo3",
