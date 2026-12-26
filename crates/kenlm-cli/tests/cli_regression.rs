@@ -172,7 +172,7 @@ fn query_output_does_not_depend_on_threads() {
 
     let output = run("0");
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--threads must be"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be a positive integer"));
 }
 
 #[test]
@@ -255,7 +255,10 @@ fn query_applies_the_load_mode() {
 
     let output = query(&["-l", "wrong", binary]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("possible values: lazy, populate, read, parallel")
+    );
 }
 
 #[test]
@@ -382,7 +385,7 @@ fn lmplz_rejects_invalid_thread_count() {
         .expect("failed to run lmplz");
 
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("--threads must be a positive integer"));
+    assert!(stderr(&output).contains("'--threads <N>': must be a positive integer"));
 }
 
 #[test]
@@ -1476,7 +1479,7 @@ fn lmplz_discount_fallback_rejects_too_many_values() {
     );
 
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("at most three values"));
+    assert!(stderr(&output).contains("unexpected argument"));
 }
 
 #[test]
@@ -1879,7 +1882,7 @@ fn interpolate_rejects_just_tune_without_tuning_file() {
         .expect("failed to run interpolate");
 
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("--just_tune requires -t/--tuning"));
+    assert!(stderr(&output).contains("--tuning <FILE>|--text_dir <DIR>"));
     assert!(!stdout(&output).contains("\\data\\"));
 }
 
@@ -1911,4 +1914,62 @@ fn write_synthetic_kenlm_header(
     }
     bytes.resize(bytes.len().max(min_len), 0);
     fs::write(path, bytes).expect("failed to write synthetic KenLM header");
+}
+
+#[test]
+fn all_tools_have_help_and_reject_unknown_options() {
+    for bin in [
+        env!("CARGO_BIN_EXE_build_binary"),
+        env!("CARGO_BIN_EXE_count_ngrams"),
+        env!("CARGO_BIN_EXE_dump_counts"),
+        env!("CARGO_BIN_EXE_filter"),
+        env!("CARGO_BIN_EXE_fragment"),
+        env!("CARGO_BIN_EXE_interpolate"),
+        env!("CARGO_BIN_EXE_kenlm_benchmark"),
+        env!("CARGO_BIN_EXE_kenlm_profile"),
+        env!("CARGO_BIN_EXE_lmplz"),
+        env!("CARGO_BIN_EXE_phrase_table_vocab"),
+        env!("CARGO_BIN_EXE_query"),
+    ] {
+        for option in ["-h", "--help"] {
+            let output = run_with_stdin(bin, &[option], "");
+            assert_success(&output);
+            let help = String::from_utf8_lossy(&output.stdout);
+            assert!(help.contains("Usage: "), "{bin}: {help}");
+        }
+        let output = run_with_stdin(bin, &["--version"], "");
+        assert_success(&output);
+        assert!(String::from_utf8_lossy(&output.stdout).contains(env!("CARGO_PKG_VERSION")));
+
+        for args in [["--bogus"].as_slice(), &[]] {
+            let output = run_with_stdin(bin, args, "");
+            assert_eq!(output.status.code(), Some(2), "{bin} {args:?}");
+            assert!(output.stdout.is_empty());
+            assert!(stderr(&output).contains("error: "), "{bin} {args:?}");
+        }
+    }
+}
+
+#[test]
+fn options_that_exclude_each_other_are_rejected() {
+    let interpolate = env!("CARGO_BIN_EXE_interpolate");
+    let query = env!("CARGO_BIN_EXE_query");
+    let filter = env!("CARGO_BIN_EXE_filter");
+    let build_binary = env!("CARGO_BIN_EXE_build_binary");
+    for (bin, args) in [
+        (interpolate, "-m a -w 1 -t text"),
+        (interpolate, "-m a -w 1 --text_field text"),
+        (interpolate, "-m a -t text --text_dir dir --text_field text"),
+        (interpolate, "-m a"),
+        (query, "--text text --text_dir dir --text_field text model"),
+        (query, "--text_dir dir model"),
+        (query, "--text_field text model"),
+        (filter, "phrase single vocab:a model:b out"),
+        (filter, "single model:a model:b out"),
+        (build_binary, "-b 5 trie model out"),
+        (build_binary, "bad model out"),
+    ] {
+        let output = run_with_stdin(bin, &args.split(' ').collect::<Vec<_>>(), "");
+        assert_eq!(output.status.code(), Some(2), "{args}: {}", stderr(&output));
+    }
 }

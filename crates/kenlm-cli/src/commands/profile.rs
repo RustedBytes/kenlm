@@ -1,84 +1,42 @@
 use std::time::Instant;
 
-use clap::{Arg, ArgAction, Command};
+use clap::Parser;
 use kenlm_core::Model;
 
-use crate::commands::shared::{
-    add_text_input_args, collect_text_input_lines, string_arg, validate_text_input_args,
-};
+use crate::commands::shared::{TextInput, collect_text_input_lines, parse_args, positive_integer};
+
+/// Score text repeatedly and report the time for loading, reading and scoring
+#[derive(Debug, Parser)]
+#[command(name = "kenlm_profile", version)]
+struct ProfileArgs {
+    /// How often to score the text
+    #[arg(short, long, value_name = "N", default_value = "1", value_parser = positive_integer)]
+    repeat: usize,
+    #[command(flatten)]
+    input: TextInput,
+    /// ARPA or binary file
+    model: String,
+}
 
 pub fn profile_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("kenlm_profile", String::as_str);
-    let matches = match add_text_input_args(
-        Command::new("kenlm_profile").disable_help_flag(true).arg(
-            Arg::new("repeat")
-                .short('r')
-                .long("repeat")
-                .num_args(1)
-                .default_value("1"),
-        ),
-    )
-    .arg(
-        Arg::new("help")
-            .short('h')
-            .long("help")
-            .action(ArgAction::SetTrue),
-    )
-    .arg(
-        Arg::new("model")
-            .num_args(1)
-            .required_unless_present("help"),
-    )
-    .try_get_matches_from(args.clone())
-    {
-        Ok(matches) => matches,
-        Err(err) => {
-            eprintln!("{err}");
-            profile_usage(program);
-            return 2;
-        }
-    };
-    if matches.get_flag("help") {
-        profile_usage(program);
-        return 0;
+    match parse_args::<ProfileArgs>(args, "kenlm_profile") {
+        Ok((program, options)) => profile(&program, &options),
+        Err(status) => status,
     }
+}
 
-    let repeat = match matches
-        .get_one::<String>("repeat")
-        .expect("defaulted by clap")
-        .parse::<usize>()
-    {
-        Ok(value) if value > 0 => value,
-        _ => {
-            eprintln!("{program}: repeat must be a positive integer");
-            return 2;
-        }
-    };
-    let model_path = matches
-        .get_one::<String>("model")
-        .expect("required by clap");
-    let text_path = string_arg(&matches, "text");
-    let text_dir = string_arg(&matches, "text-dir");
-    let text_field = string_arg(&matches, "text-field");
-    if !validate_text_input_args(
-        program,
-        text_path.as_deref(),
-        text_dir.as_deref(),
-        text_field.as_deref(),
-    ) {
-        return 2;
-    }
+fn profile(program: &str, options: &ProfileArgs) -> i32 {
+    let repeat = options.repeat;
     log::info!(
         "starting profile: model={} repeat={} text_path={} text_dir={}",
-        model_path,
+        options.model,
         repeat,
-        text_path.as_deref().unwrap_or("<stdin>"),
-        text_dir.as_deref().unwrap_or("")
+        options.input.path(),
+        options.input.directory()
     );
 
     let load_start = Instant::now();
-    let model = match Model::load(model_path) {
+    let model = match Model::load(&options.model) {
         Ok(model) => model,
         Err(err) => {
             eprintln!("{program}: {err}");
@@ -88,12 +46,7 @@ pub fn profile_main(args: impl IntoIterator<Item = String>) -> i32 {
     let load_elapsed = load_start.elapsed();
 
     let read_start = Instant::now();
-    let Some(sentences) = collect_text_input_lines(
-        program,
-        text_path.as_deref(),
-        text_dir.as_deref(),
-        text_field.as_deref(),
-    ) else {
+    let Some(sentences) = collect_text_input_lines(program, &options.input) else {
         return 1;
     };
     let read_elapsed = read_start.elapsed();
@@ -134,13 +87,4 @@ pub fn profile_main(args: impl IntoIterator<Item = String>) -> i32 {
         score_seconds
     );
     0
-}
-
-fn profile_usage(program: &str) {
-    eprintln!(
-        "usage: {program} [-r REPEAT] [--text CORPUS | --text_dir DIR --text_field FIELD] MODEL < sentences"
-    );
-    eprintln!(
-        "Runs a repeatable scoring workload and reports load/read/score timings. --text_dir reads .jsonl, .ndjson, and .parquet files from FIELD."
-    );
 }

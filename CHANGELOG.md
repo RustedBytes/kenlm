@@ -7,6 +7,8 @@ All crates of the workspace share one version and follow
 
 - `lmplz` is two to three times faster on computers with several processors. It
   sorts, estimates and writes n-grams with all of them. `--threads` limits them.
+- `--help` of all command-line tools describes every option and goes to stdout.
+  Errors in options name the option and its valid values. `--version` is new.
 
 ## [0.1.1] - 2026-12-26
 

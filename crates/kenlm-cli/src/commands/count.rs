@@ -1,76 +1,39 @@
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 
-use clap::{Arg, ArgAction, Command};
+use clap::Parser;
 
-use crate::commands::shared::{
-    add_text_input_args, string_arg, validate_text_input_args, with_text_input_reader,
-};
+use crate::commands::shared::{TextInput, parse_args, positive_integer, with_text_input_reader};
+
+/// Count the n-grams of a text and print them as "count<TAB>ngram"
+#[derive(Debug, Parser)]
+#[command(name = "count_ngrams", version)]
+struct CountNgramsArgs {
+    /// Length of the longest n-grams
+    #[arg(short, long, value_name = "N", value_parser = positive_integer)]
+    order: usize,
+    #[command(flatten)]
+    input: TextInput,
+}
 
 pub fn count_ngrams_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("count_ngrams", String::as_str);
-    let matches = match add_text_input_args(
-        Command::new("count_ngrams")
-            .disable_help_flag(true)
-            .arg(Arg::new("order").short('o').long("order").num_args(1)),
-    )
-    .arg(
-        Arg::new("help")
-            .short('h')
-            .long("help")
-            .action(ArgAction::SetTrue),
-    )
-    .try_get_matches_from(args.clone())
-    {
-        Ok(matches) => matches,
-        Err(err) => {
-            eprintln!("{err}");
-            count_usage(program);
-            return 2;
-        }
-    };
-    if matches.get_flag("help") {
-        count_usage(program);
-        return 0;
+    match parse_args::<CountNgramsArgs>(args, "count_ngrams") {
+        Ok((program, options)) => count_ngrams(&program, &options),
+        Err(status) => status,
     }
-    let order = if let Some(raw) = matches.get_one::<String>("order") {
-        match raw.parse::<usize>() {
-            Ok(value) if value > 0 => value,
-            _ => {
-                eprintln!("{program}: order must be a positive integer");
-                return 2;
-            }
-        }
-    } else {
-        count_usage(program);
-        return 2;
-    };
-    let text_path = string_arg(&matches, "text");
-    let text_dir = string_arg(&matches, "text-dir");
-    let text_field = string_arg(&matches, "text-field");
-    if !validate_text_input_args(
-        program,
-        text_path.as_deref(),
-        text_dir.as_deref(),
-        text_field.as_deref(),
-    ) {
-        return 2;
-    }
+}
 
+fn count_ngrams(program: &str, options: &CountNgramsArgs) -> i32 {
+    let order = options.order;
     log::info!(
         "starting count_ngrams: order={} text_path={} text_dir={}",
         order,
-        text_path.as_deref().unwrap_or("<stdin>"),
-        text_dir.as_deref().unwrap_or("")
+        options.input.path(),
+        options.input.directory()
     );
-    let counts = with_text_input_reader(
-        program,
-        text_path.as_deref(),
-        text_dir.as_deref(),
-        text_field.as_deref(),
-        |reader| count_ngrams_from_reader(program, reader, order),
-    );
+    let counts = with_text_input_reader(program, &options.input, |reader| {
+        count_ngrams_from_reader(program, reader, order)
+    });
     let Some(counts) = counts else {
         return 1;
     };
@@ -95,69 +58,37 @@ fn count_ngrams_from_reader<R: BufRead + ?Sized>(
     }
 }
 
-pub fn dump_counts_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("dump_counts", String::as_str);
-    let matches = match Command::new("dump_counts")
-        .disable_help_flag(true)
-        .arg(
-            Arg::new("help")
-                .short('h')
-                .long("help")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("counts")
-                .num_args(1)
-                .required_unless_present("help"),
-        )
-        .arg(
-            Arg::new("vocabulary")
-                .num_args(1)
-                .required_unless_present("help"),
-        )
-        .arg(
-            Arg::new("order")
-                .num_args(1)
-                .required_unless_present("help"),
-        )
-        .try_get_matches_from(args.clone())
-    {
-        Ok(matches) => matches,
-        Err(err) => {
-            eprintln!("{err}");
-            eprintln!("usage: {program} counts vocabulary order");
-            eprintln!(
-                "The counts file contains order many 4-byte vocabulary ids followed by an 8-byte count per record."
-            );
-            return 2;
-        }
-    };
-    if matches.get_flag("help") {
-        eprintln!("usage: {program} counts vocabulary order");
-        eprintln!(
-            "The counts file contains order many 4-byte vocabulary ids followed by an 8-byte count per record."
-        );
-        return 0;
-    }
+/// Print a binary file with counts as text
+///
+/// The file has records of ORDER 4-byte vocabulary ids followed by an 8-byte count.
+#[derive(Debug, Parser)]
+#[command(name = "dump_counts", version)]
+struct DumpCountsArgs {
+    /// File with counts
+    #[arg(value_name = "COUNTS")]
+    counts: String,
+    /// File with the words by id, each followed by a NUL byte
+    #[arg(value_name = "VOCABULARY")]
+    vocabulary: String,
+    /// Length of the n-grams in the file
+    #[arg(value_name = "ORDER", value_parser = positive_integer)]
+    order: usize,
+}
 
-    let counts_path = matches
-        .get_one::<String>("counts")
-        .expect("required by clap");
-    let vocab_path = matches
-        .get_one::<String>("vocabulary")
-        .expect("required by clap");
-    let order = match matches
-        .get_one::<String>("order")
-        .expect("required by clap")
-        .parse::<usize>()
-    {
-        Ok(order) if order > 0 => order,
-        _ => {
-            eprintln!("{program}: order must be a positive integer");
-            return 2;
-        }
-    };
+pub fn dump_counts_main(args: impl IntoIterator<Item = String>) -> i32 {
+    match parse_args::<DumpCountsArgs>(args, "dump_counts") {
+        Ok((program, options)) => dump_counts(&program, &options),
+        Err(status) => status,
+    }
+}
+
+fn dump_counts(program: &str, options: &DumpCountsArgs) -> i32 {
+    let DumpCountsArgs {
+        counts: counts_path,
+        vocabulary: vocab_path,
+        order,
+    } = options;
+    let order = *order;
     log::info!("starting dump_counts: counts={counts_path} vocabulary={vocab_path} order={order}");
     let vocab_bytes = match fs::read(vocab_path) {
         Ok(bytes) => bytes,
@@ -237,13 +168,4 @@ pub fn dump_counts_main(args: impl IntoIterator<Item = String>) -> i32 {
             return 1;
         }
     }
-}
-
-pub(crate) fn count_usage(program: &str) {
-    eprintln!(
-        "usage: {program} -o ORDER [--text CORPUS | --text_dir DIR --text_field FIELD] < corpus"
-    );
-    eprintln!(
-        "Rust count_ngrams prints text counts as: count<TAB>ngram. --text_dir reads .jsonl, .ndjson, and .parquet files from FIELD."
-    );
 }

@@ -10,11 +10,15 @@ pub(super) fn create_arpa(program: &str, path: &str) -> Result<File, ExitStatus>
         .map_err(|err| fail(program, 1, format!("failed to create ARPA {path}: {err}")))
 }
 
-pub(super) fn write_header<W: Write>(writer: &mut W, args: &LmplzArgs) -> io::Result<()> {
+pub(super) fn write_header<W: Write>(
+    writer: &mut W,
+    args: &LmplzArgs,
+    smoothing: Smoothing,
+) -> io::Result<()> {
     if args.verbose_header {
         writeln!(writer, "# Rust KenLM lmplz")?;
         writeln!(writer, "# order: {}", args.order)?;
-        writeln!(writer, "# smoothing: {}", smoothing_name(args.smoothing))?;
+        writeln!(writer, "# smoothing: {}", smoothing_name(smoothing))?;
     }
     Ok(())
 }

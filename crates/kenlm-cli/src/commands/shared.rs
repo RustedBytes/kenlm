@@ -1,36 +1,40 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 
-use clap::{Arg, Command};
+use clap::error::ErrorKind;
+use clap::{Args, Parser};
 
 use crate::commands::tabular::TabularDirCorpusReader;
 
-pub(crate) fn string_arg(matches: &clap::ArgMatches, id: &str) -> Option<String> {
-    matches.get_one::<String>(id).cloned()
+/// Returns the program name and its options. `Err` holds the exit status after
+/// printing an error, or the help if it was requested.
+pub(crate) fn parse_args<T: Parser>(
+    args: impl IntoIterator<Item = String>,
+    default_program: &str,
+) -> Result<(String, T), i32> {
+    let args = args.into_iter().collect::<Vec<_>>();
+    let program = args.first().map_or(default_program, String::as_str);
+    match T::try_parse_from(&args) {
+        Ok(options) => Ok((program.to_owned(), options)),
+        Err(error) => Err(report(&error)),
+    }
 }
 
-pub(crate) fn string_values(matches: &clap::ArgMatches, id: &str) -> Vec<String> {
-    matches
-        .get_many::<String>(id)
-        .map_or_default(|values| values.cloned().collect())
+/// Reports options that are valid only on their own. Returns the exit status.
+pub(crate) fn usage_error<T: Parser>(message: impl std::fmt::Display) -> i32 {
+    report(&T::command().error(ErrorKind::ValueValidation, message))
 }
 
-/// Returns the exit status after reporting an invalid value.
-pub(crate) fn positive_integer(
-    program: &str,
-    matches: &clap::ArgMatches,
-    id: &str,
-    label: &str,
-) -> Result<Option<usize>, i32> {
-    let Some(raw) = matches.get_one::<String>(id) else {
-        return Ok(None);
-    };
-    match raw.parse::<usize>() {
-        Ok(value) if value > 0 => Ok(Some(value)),
-        _ => {
-            eprintln!("{program}: {label} must be a positive integer");
-            Err(2)
-        }
+fn report(error: &clap::Error) -> i32 {
+    // There is nowhere else to report that this failed.
+    let _ = error.print();
+    error.exit_code()
+}
+
+pub(crate) fn positive_integer(raw: &str) -> Result<usize, &'static str> {
+    match raw.parse() {
+        Ok(value) if value > 0 => Ok(value),
+        _ => Err("must be a positive integer"),
     }
 }
 
@@ -48,42 +52,38 @@ pub(crate) fn configure_threads(program: &str, threads: Option<usize>) -> Result
         })
 }
 
-pub(crate) fn add_text_input_args(command: Command) -> Command {
-    command
-        .arg(Arg::new("text").long("text").num_args(1))
-        .arg(Arg::new("text-dir").long("text_dir").num_args(1))
-        .arg(Arg::new("text-field").long("text_field").num_args(1))
+/// Where to read text from. The default is stdin.
+#[derive(Args, Debug)]
+pub(crate) struct TextInput {
+    /// Read text from this file instead of stdin
+    #[arg(long, value_name = "FILE", conflicts_with = "text_dir")]
+    pub(crate) text: Option<String>,
+    /// Read text from the .jsonl, .ndjson and .parquet files in this directory
+    #[arg(long = "text_dir", value_name = "DIR", requires = "text_field")]
+    pub(crate) text_dir: Option<String>,
+    /// Field with the text in the files of --text_dir
+    #[arg(long = "text_field", value_name = "FIELD", requires = "text_dir")]
+    pub(crate) text_field: Option<String>,
 }
 
-pub(crate) fn validate_text_input_args(
-    program: &str,
-    text_path: Option<&str>,
-    text_dir: Option<&str>,
-    text_field: Option<&str>,
-) -> bool {
-    if text_path.is_some() && text_dir.is_some() {
-        eprintln!("{program}: use only one of --text or --text_dir");
-        return false;
+impl TextInput {
+    /// For log messages.
+    pub(crate) fn path(&self) -> &str {
+        self.text.as_deref().unwrap_or("<stdin>")
     }
-    if text_dir.is_some() && text_field.is_none() {
-        eprintln!("{program}: --text_dir requires --text_field");
-        return false;
+
+    /// For log messages.
+    pub(crate) fn directory(&self) -> &str {
+        self.text_dir.as_deref().unwrap_or_default()
     }
-    if text_dir.is_none() && text_field.is_some() {
-        eprintln!("{program}: --text_field requires --text_dir");
-        return false;
-    }
-    true
 }
 
 pub(crate) fn with_text_input_reader<T>(
     program: &str,
-    text_path: Option<&str>,
-    text_dir: Option<&str>,
-    text_field: Option<&str>,
+    input: &TextInput,
     callback: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Option<T> {
-    match text_path {
+    match &input.text {
         Some(path) => {
             let input = match fs::File::open(path) {
                 Ok(input) => input,
@@ -96,15 +96,17 @@ pub(crate) fn with_text_input_reader<T>(
             callback(&mut reader)
         }
         None => {
-            if let Some(path) = text_dir {
-                let mut reader =
-                    match TabularDirCorpusReader::open(path, text_field.unwrap_or_default()) {
-                        Ok(reader) => reader,
-                        Err(err) => {
-                            eprintln!("{program}: failed to read --text_dir {path}: {err}");
-                            return None;
-                        }
-                    };
+            if let Some(path) = &input.text_dir {
+                let mut reader = match TabularDirCorpusReader::open(
+                    path,
+                    input.text_field.as_deref().unwrap_or_default(),
+                ) {
+                    Ok(reader) => reader,
+                    Err(err) => {
+                        eprintln!("{program}: failed to read --text_dir {path}: {err}");
+                        return None;
+                    }
+                };
                 callback(&mut reader)
             } else {
                 let stdin = io::stdin();
@@ -115,35 +117,22 @@ pub(crate) fn with_text_input_reader<T>(
     }
 }
 
-pub(crate) fn collect_text_input_lines(
-    program: &str,
-    text_path: Option<&str>,
-    text_dir: Option<&str>,
-    text_field: Option<&str>,
-) -> Option<Vec<String>> {
-    with_text_input_reader(
-        program,
-        text_path,
-        text_dir,
-        text_field,
-        |reader| match read_lines(reader) {
-            Ok(lines) => Some(lines),
-            Err(err) => {
-                eprintln!("{program}: failed to read corpus: {err}");
-                None
-            }
-        },
-    )
+pub(crate) fn collect_text_input_lines(program: &str, input: &TextInput) -> Option<Vec<String>> {
+    with_text_input_reader(program, input, |reader| match read_lines(reader) {
+        Ok(lines) => Some(lines),
+        Err(err) => {
+            eprintln!("{program}: failed to read corpus: {err}");
+            None
+        }
+    })
 }
 
 pub(crate) fn process_text_input_lines(
     program: &str,
-    text_path: Option<&str>,
-    text_dir: Option<&str>,
-    text_field: Option<&str>,
+    input: &TextInput,
     mut callback: impl FnMut(String) -> bool,
 ) -> bool {
-    with_text_input_reader(program, text_path, text_dir, text_field, |reader| {
+    with_text_input_reader(program, input, |reader| {
         let mut line = String::new();
         loop {
             line.clear();
@@ -171,15 +160,17 @@ pub(crate) fn process_text_input_lines(
 /// write a line and wait for the answer.
 pub(crate) fn process_text_input_batches(
     program: &str,
-    text_path: Option<&str>,
-    text_dir: Option<&str>,
-    text_field: Option<&str>,
+    input: &TextInput,
     mut callback: impl FnMut(&str) -> bool,
 ) -> bool {
     const BATCH_SIZE: usize = 1 << 20;
     // Rows of tables arrive in small pieces.
-    let batch_size = if text_dir.is_some() { BATCH_SIZE } else { 1 };
-    with_text_input_reader(program, text_path, text_dir, text_field, |reader| {
+    let batch_size = if input.text_dir.is_some() {
+        BATCH_SIZE
+    } else {
+        1
+    };
+    with_text_input_reader(program, input, |reader| {
         // Large reads bypass the smaller buffer of `reader`.
         let mut reader = BufReader::with_capacity(BATCH_SIZE, reader);
         let mut batch = Vec::new();

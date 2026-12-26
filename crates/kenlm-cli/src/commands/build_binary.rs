@@ -1,46 +1,150 @@
 use std::{fs, io};
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Parser, ValueEnum};
 use kenlm_core::format::{
     ModelType, is_rust_binary, probing_binary_layout, read_binary_metadata, trie_binary_layout,
 };
 use kenlm_core::{BinaryFormat, Config, KenlmError, Model, convert_model};
 
-use crate::commands::shared::{parse_lmplz_size, string_values};
+use crate::commands::shared::{parse_args, parse_lmplz_size, usage_error};
 
-pub fn build_binary_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("build_binary", String::as_str);
-    let invocation = match parse_build_binary_args(&args) {
-        Ok(invocation) => invocation,
-        Err(BuildBinaryParseError::Help) => {
-            build_binary_usage(program);
-            return 0;
-        }
-        Err(BuildBinaryParseError::Invalid(message)) => {
-            eprintln!("{program}: {message}");
-            build_binary_usage(program);
-            return 2;
-        }
-    };
-
-    match invocation {
-        BuildBinaryInvocation::Inspect { path } => inspect_build_binary_input(program, &path),
-        BuildBinaryInvocation::Build {
-            kind,
-            input,
-            output,
-            options,
-        } => build_binary_write(program, kind, &input, &output, &options),
-    }
+/// Convert a language model to a binary file, or describe a model
+#[derive(Debug, Parser)]
+#[command(
+    name = "build_binary",
+    version,
+    override_usage = "build_binary [OPTIONS] [TYPE] INPUT OUTPUT\n       build_binary MODEL"
+)]
+struct BuildBinaryArgs {
+    /// Quantize probabilities to this many bits; for trie
+    #[arg(short = 'q', value_name = "BITS")]
+    prob_bits: Option<u8>,
+    /// Quantize backoffs to this many bits [default: as -q]
+    #[arg(short = 'b', value_name = "BITS", requires = "prob_bits")]
+    backoff_bits: Option<u8>,
+    /// Compress pointers by cutting off at most this many bits; for trie
+    #[arg(short = 'a', value_name = "BITS")]
+    pointer_bits: Option<u8>,
+    /// Log10 probability of <unk> if the model has none
+    #[arg(
+        short = 'u',
+        value_name = "LOG10",
+        default_value_t = Config::default().unknown_missing_logprob,
+        value_parser = finite_number,
+        allow_hyphen_values = true
+    )]
+    unknown_logprob: f32,
+    /// Size of hash tables relative to their contents; for probing
+    #[arg(
+        short = 'p',
+        value_name = "MULTIPLIER",
+        default_value = "1.5",
+        value_parser = probing_multiplier
+    )]
+    probing_multiplier: f32,
+    /// Models of lower orders for rest costs, separated by spaces; for probing
+    #[arg(short = 'r', value_name = "\"LOWER1 LOWER2 ...\"", value_parser = lower_models)]
+    rest_lower_files: Option<LowerModels>,
+    /// Do not store the words
+    #[arg(short = 'v')]
+    omit_vocab: bool,
+    /// Accepted for compatibility
+    #[arg(short = 's')]
+    sorted: bool,
+    /// Accepted for compatibility
+    #[arg(short = 'i')]
+    positive_log_probability: bool,
+    /// Accepted for compatibility
+    #[arg(short = 'w', value_name = "METHOD", value_parser = ["mmap", "after"])]
+    write_method: Option<String>,
+    /// Accepted for compatibility
+    #[arg(short = 'T', short_alias = 't', value_name = "PREFIX")]
+    temp_prefix: Option<String>,
+    /// Accepted for compatibility
+    #[arg(short = 'S', value_name = "SIZE", value_parser = parse_lmplz_size)]
+    memory: Option<usize>,
+    /// Accepted for compatibility
+    #[arg(short = 'm', value_name = "MEGABYTES")]
+    memory_mb: Option<usize>,
+    /// Type of the output, the model and the output file
+    ///
+    /// The type is probing (fastest, the default), rest_probing, trie (smallest)
+    /// or rust (a cache for this implementation only). A model alone is described.
+    #[arg(value_name = "[TYPE] INPUT OUTPUT", required = true, num_args = 1..=3)]
+    files: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "snake_case")]
 enum BuildBinaryKind {
+    #[value(alias = "rust_cache")]
     Rust,
     Probing,
     RestProbing,
     Trie,
+}
+
+/// The files of `-r`, which are one value.
+#[derive(Clone, Debug)]
+struct LowerModels(Vec<String>);
+
+fn lower_models(raw: &str) -> Result<LowerModels, &'static str> {
+    let files = raw
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Err("expected at least one lower-order model file");
+    }
+    Ok(LowerModels(files))
+}
+
+fn finite_number(raw: &str) -> Result<f32, &'static str> {
+    match raw.parse::<f32>() {
+        Ok(value) if value.is_finite() => Ok(value),
+        _ => Err("must be a finite number"),
+    }
+}
+
+fn probing_multiplier(raw: &str) -> Result<f32, &'static str> {
+    match finite_number(raw) {
+        Ok(value) if value > 1.0 => Ok(value),
+        _ => Err("must be greater than 1.0"),
+    }
+}
+
+pub fn build_binary_main(args: impl IntoIterator<Item = String>) -> i32 {
+    let (program, args) = match parse_args::<BuildBinaryArgs>(args, "build_binary") {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
+    let (kind, input, output) = match args.files.as_slice() {
+        [model] if args.rest_lower_files.is_some() => {
+            return usage_error::<BuildBinaryArgs>(format!("-r needs an output besides {model}"));
+        }
+        [model] => return inspect_build_binary_input(&program, model),
+        [input, output] => (BuildBinaryKind::Probing, input, output),
+        [kind, input, output] => match BuildBinaryKind::from_str(kind, false) {
+            Ok(kind) => (kind, input, output),
+            Err(_) => {
+                return usage_error::<BuildBinaryArgs>(format!("unknown model type {kind:?}"));
+            }
+        },
+        _ => return usage_error::<BuildBinaryArgs>("expected input and output files"),
+    };
+    let options = BuildBinaryOptions {
+        config: Config {
+            unknown_missing_logprob: args.unknown_logprob,
+            ..Config::default()
+        },
+        include_vocab: !args.omit_vocab,
+        probing_multiplier: args.probing_multiplier,
+        rest_lower_files: args.rest_lower_files.map(|files| files.0),
+        prob_bits: args.prob_bits,
+        backoff_bits: args.backoff_bits.or(args.prob_bits),
+        pointer_bits: args.pointer_bits,
+    };
+    build_binary_write(&program, kind, input, output, &options)
 }
 
 #[derive(Clone, Debug)]
@@ -52,222 +156,6 @@ struct BuildBinaryOptions {
     prob_bits: Option<u8>,
     backoff_bits: Option<u8>,
     pointer_bits: Option<u8>,
-}
-
-impl Default for BuildBinaryOptions {
-    fn default() -> Self {
-        Self {
-            config: Config::default(),
-            include_vocab: true,
-            probing_multiplier: 1.5,
-            rest_lower_files: None,
-            prob_bits: None,
-            backoff_bits: None,
-            pointer_bits: None,
-        }
-    }
-}
-
-#[derive(Debug)]
-enum BuildBinaryInvocation {
-    Inspect {
-        path: String,
-    },
-    Build {
-        kind: BuildBinaryKind,
-        input: String,
-        output: String,
-        options: BuildBinaryOptions,
-    },
-}
-
-#[derive(Debug)]
-enum BuildBinaryParseError {
-    Help,
-    Invalid(String),
-}
-
-fn parse_build_binary_args(
-    args: &[String],
-) -> std::result::Result<BuildBinaryInvocation, BuildBinaryParseError> {
-    let matches = Command::new("build_binary")
-        .disable_help_flag(true)
-        .arg(
-            Arg::new("help")
-                .short('h')
-                .long("help")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(Arg::new("prob-bits").short('q').num_args(1))
-        .arg(Arg::new("backoff-bits").short('b').num_args(1))
-        .arg(Arg::new("pointer-bits").short('a').num_args(1))
-        .arg(
-            Arg::new("unknown-logprob")
-                .short('u')
-                .num_args(1)
-                .allow_hyphen_values(true),
-        )
-        .arg(Arg::new("probing-multiplier").short('p').num_args(1))
-        .arg(Arg::new("rest-lower").short('r').num_args(1))
-        .arg(Arg::new("omit-vocab").short('v').action(ArgAction::SetTrue))
-        .arg(Arg::new("sorted").short('s').action(ArgAction::SetTrue))
-        .arg(
-            Arg::new("interpolate")
-                .short('i')
-                .action(ArgAction::SetTrue),
-        )
-        .arg(Arg::new("write-method").short('w').num_args(1))
-        .arg(
-            Arg::new("temp-prefix")
-                .short('T')
-                .short_alias('t')
-                .num_args(1),
-        )
-        .arg(Arg::new("memory").short('S').num_args(1))
-        .arg(Arg::new("memory-mb").short('m').num_args(1))
-        .arg(Arg::new("positional").num_args(1..=3))
-        .try_get_matches_from(args)
-        .map_err(|err| {
-            if err.kind() == clap::error::ErrorKind::DisplayHelp {
-                BuildBinaryParseError::Help
-            } else {
-                BuildBinaryParseError::Invalid(err.to_string())
-            }
-        })?;
-    if matches.get_flag("help") {
-        return Err(BuildBinaryParseError::Help);
-    }
-
-    let mut options = BuildBinaryOptions::default();
-    if let Some(raw) = matches.get_one::<String>("prob-bits") {
-        let bits = parse_u8_option(raw, "-q expects an integer bit width")?;
-        options.prob_bits = Some(bits);
-        if matches.get_one::<String>("backoff-bits").is_none() {
-            options.backoff_bits = Some(bits);
-        }
-    }
-    if let Some(raw) = matches.get_one::<String>("backoff-bits") {
-        options.backoff_bits = Some(parse_u8_option(raw, "-b expects an integer bit width")?);
-    }
-    if let Some(raw) = matches.get_one::<String>("pointer-bits") {
-        options.pointer_bits = Some(parse_u8_option(
-            raw,
-            "-a expects an integer pointer bit width",
-        )?);
-    }
-    if let Some(raw) = matches.get_one::<String>("unknown-logprob") {
-        options.config.unknown_missing_logprob = raw
-            .parse::<f32>()
-            .map_err(|_| {
-                BuildBinaryParseError::Invalid("-u expects a finite log10 probability".to_owned())
-            })
-            .and_then(|value| {
-                if value.is_finite() {
-                    Ok(value)
-                } else {
-                    invalid("-u expects a finite log10 probability")
-                }
-            })?;
-    }
-    if let Some(raw) = matches.get_one::<String>("probing-multiplier") {
-        options.probing_multiplier = raw
-            .parse::<f32>()
-            .map_err(|_| {
-                BuildBinaryParseError::Invalid(
-                    "-p expects a probing multiplier greater than 1.0".to_owned(),
-                )
-            })
-            .and_then(|value| {
-                if value.is_finite() && value > 1.0 {
-                    Ok(value)
-                } else {
-                    invalid("-p expects a probing multiplier greater than 1.0")
-                }
-            })?;
-    }
-    if let Some(raw_files) = matches.get_one::<String>("rest-lower") {
-        let files = raw_files
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        if files.is_empty() {
-            return invalid("-r expects at least one lower-order model file");
-        }
-        options.rest_lower_files = Some(files);
-    }
-    if matches.get_flag("omit-vocab") {
-        options.include_vocab = false;
-    }
-    if let Some(raw) = matches.get_one::<String>("write-method")
-        && raw != "mmap"
-        && raw != "after"
-    {
-        return invalid("-w expects mmap or after");
-    }
-    if let Some(raw) = matches.get_one::<String>("memory")
-        && let Err(message) = parse_lmplz_size(raw)
-    {
-        return invalid(message);
-    }
-    if let Some(raw) = matches.get_one::<String>("memory-mb")
-        && raw.parse::<usize>().is_err()
-    {
-        return invalid("-m expects a memory size in megabytes");
-    }
-
-    if options.prob_bits.is_none() && options.backoff_bits.is_some() {
-        return invalid("backoff quantization (-b) requires probability quantization (-q)");
-    }
-
-    let mut positional = string_values(&matches, "positional");
-    match positional.len() {
-        1 => {
-            if options.rest_lower_files.is_some() {
-                return invalid("-r requires an output build command");
-            }
-            Ok(BuildBinaryInvocation::Inspect {
-                path: positional.remove(0),
-            })
-        }
-        2 => Ok(BuildBinaryInvocation::Build {
-            kind: BuildBinaryKind::Probing,
-            input: positional.remove(0),
-            output: positional.remove(0),
-            options,
-        }),
-        3 => {
-            let kind = parse_build_binary_kind(&positional[0])?;
-            positional.remove(0);
-            Ok(BuildBinaryInvocation::Build {
-                kind,
-                input: positional.remove(0),
-                output: positional.remove(0),
-                options,
-            })
-        }
-        _ => invalid("expected input/output paths"),
-    }
-}
-
-fn invalid<T, S: Into<String>>(message: S) -> std::result::Result<T, BuildBinaryParseError> {
-    Err(BuildBinaryParseError::Invalid(message.into()))
-}
-
-fn parse_u8_option(raw: &str, message: &str) -> std::result::Result<u8, BuildBinaryParseError> {
-    raw.parse::<u8>()
-        .map_err(|_| BuildBinaryParseError::Invalid(message.to_owned()))
-}
-
-fn parse_build_binary_kind(
-    kind: &str,
-) -> std::result::Result<BuildBinaryKind, BuildBinaryParseError> {
-    match kind {
-        "rust" | "rust_cache" => Ok(BuildBinaryKind::Rust),
-        "probing" => Ok(BuildBinaryKind::Probing),
-        "rest_probing" => Ok(BuildBinaryKind::RestProbing),
-        "trie" => Ok(BuildBinaryKind::Trie),
-        _ => invalid(format!("unknown model type {kind:?}")),
-    }
 }
 
 fn build_binary_write(
@@ -510,29 +398,4 @@ fn load_rest_lower_models(program: &str, paths: &[String]) -> std::result::Resul
         }
     }
     Ok(models)
-}
-
-fn build_binary_usage(program: &str) {
-    eprintln!(
-        "usage: {program} [-u LOG10_UNK] [-s] [-i] [-v] [-w mmap|after] [-p MULT] [-T TEMP] [-S MEM] [-m MB] [-q BITS] [-b BITS] [-a BITS] [type] INPUT OUTPUT"
-    );
-    eprintln!("       {program} INPUT OUTPUT   # write KenLM PROBING mmap binary");
-    eprintln!("       {program} rust INPUT OUTPUT   # write Rust binary cache");
-    eprintln!(
-        "       {program} [-r \"LOWER1 LOWER2 ...\"] probing INPUT OUTPUT   # write KenLM PROBING mmap binary, or REST_PROBING with -r"
-    );
-    eprintln!(
-        "       {program} [-r \"LOWER1 LOWER2 ...\"] rest_probing INPUT OUTPUT   # write KenLM REST_PROBING mmap binary"
-    );
-    eprintln!("       {program} trie INPUT OUTPUT   # write plain KenLM TRIE mmap binary");
-    eprintln!(
-        "       {program} -q BITS trie INPUT OUTPUT   # write quantized KenLM TRIE mmap binary"
-    );
-    eprintln!(
-        "       {program} -a BITS trie INPUT OUTPUT   # write array-compressed KenLM TRIE mmap binary"
-    );
-    eprintln!(
-        "       {program} -q BITS -a BITS trie INPUT OUTPUT   # write quantized array-compressed KenLM TRIE mmap binary"
-    );
-    eprintln!("       {program} MODEL          # inspect Rust cache, KenLM metadata, or ARPA size");
 }

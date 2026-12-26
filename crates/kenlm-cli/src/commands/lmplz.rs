@@ -8,11 +8,11 @@ use std::io::{self, Write};
 
 use kenlm_build::{
     CountError, CountOptions, EstimateError, ExternalCountConfig, ExternalEstimateConfig,
-    SpecialSymbolHandling,
+    Smoothing, SpecialSymbolHandling,
 };
 
 use crate::commands::lua_filter::LuaTextFilter;
-use crate::commands::shared::configure_threads;
+use crate::commands::shared::{configure_threads, parse_args};
 use args::{ExitStatus, LmplzArgs, fail};
 use corpus::{CorpusSource, estimate_entries, io_error, stream_arpa};
 use output::{create_arpa, smoothing_name, write_header};
@@ -21,25 +21,24 @@ use output::{create_arpa, smoothing_name, write_header};
 const DEFAULT_SORT_MEMORY: usize = 1 << 30;
 
 pub fn lmplz_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("lmplz", String::as_str);
-    match LmplzArgs::parse(program, &args).and_then(|args| run(program, &args)) {
+    let result = parse_args::<LmplzArgs>(args, "lmplz")
+        .and_then(|(program, args)| run(&program, &args, args.validate()?));
+    match result {
         Ok(()) => 0,
         Err(status) => status,
     }
 }
 
-fn run(program: &str, args: &LmplzArgs) -> Result<(), ExitStatus> {
+fn run(program: &str, args: &LmplzArgs, smoothing: Smoothing) -> Result<(), ExitStatus> {
     configure_threads(program, args.threads)?;
-    args.validate(program)?;
     kenlm_build::clear_shutdown_request();
     if let Err(err) = install_lmplz_shutdown_handler() {
         log::warn!("failed to install lmplz shutdown handler: {err}");
     }
 
-    let config = estimate_config(program, args)?;
+    let config = estimate_config(program, args, smoothing)?;
     let mut filter = args
-        .text_filter_path
+        .text_filter
         .as_deref()
         .map(|path| {
             LuaTextFilter::from_path(path).map_err(|err| {
@@ -54,17 +53,17 @@ fn run(program: &str, args: &LmplzArgs) -> Result<(), ExitStatus> {
     log::info!(
         "starting lmplz: order={} smoothing={} text_path={} text_dir={} text_filter={} arpa_path={} intermediate_path={}",
         args.order,
-        smoothing_name(args.smoothing),
-        args.text_path.as_deref().unwrap_or("<stdin>"),
-        args.text_dir.as_deref().unwrap_or(""),
-        args.text_filter_path.as_deref().unwrap_or(""),
-        args.arpa_path.as_deref().unwrap_or("<stdout>"),
-        args.intermediate_path.as_deref().unwrap_or("")
+        smoothing_name(smoothing),
+        args.input.path(),
+        args.input.directory(),
+        args.text_filter.as_deref().unwrap_or(""),
+        args.arpa.as_deref().unwrap_or("<stdout>"),
+        args.intermediate.as_deref().unwrap_or("")
     );
 
-    if let Some(base) = &args.intermediate_path {
+    if let Some(base) = &args.intermediate {
         write_intermediate(program, args, config, filter.as_mut(), base)
-    } else if let Some(path) = &args.arpa_path {
+    } else if let Some(path) = &args.arpa {
         log::info!("writing streamed lmplz ARPA output: path={path}");
         let mut output = create_arpa(program, path)?;
         write_streamed(program, args, config, filter.as_mut(), &mut output)
@@ -80,23 +79,31 @@ fn run(program: &str, args: &LmplzArgs) -> Result<(), ExitStatus> {
     }
 }
 
-fn estimate_config(program: &str, args: &LmplzArgs) -> Result<ExternalEstimateConfig, ExitStatus> {
-    let prune_thresholds = if args.prune_thresholds.is_empty() {
+fn estimate_config(
+    program: &str,
+    args: &LmplzArgs,
+    smoothing: Smoothing,
+) -> Result<ExternalEstimateConfig, ExitStatus> {
+    let prune_thresholds = if args.prune.is_empty() {
         None
     } else {
         Some(
-            kenlm_build::normalize_prune_thresholds(args.order, &args.prune_thresholds)
+            kenlm_build::normalize_prune_thresholds(args.order, &args.prune)
                 .map_err(|err| fail(program, 2, err))?,
         )
     };
     let parallel_workers = args
         .threads
         .unwrap_or_else(|| rayon::current_num_threads().max(1));
-    let max_count_records = args.memory_budget_bytes.map_or(250_000, |bytes| {
+    let temp_prefix = args
+        .temp_prefix
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("kenlm-rust-lmplz"));
+    let max_count_records = args.memory_budget_bytes().map_or(250_000, |bytes| {
         count_records_for_memory_budget(bytes, parallel_workers)
     });
     let limit_vocab = args
-        .limit_vocab_path
+        .limit_vocab_file
         .as_deref()
         .map(|path| {
             read_limit_vocab(path).map_err(|err| {
@@ -118,10 +125,10 @@ fn estimate_config(program: &str, args: &LmplzArgs) -> Result<ExternalEstimateCo
                 SpecialSymbolHandling::Reject
             },
         },
-        external_count: ExternalCountConfig::new(&args.temp_prefix, max_count_records)
+        external_count: ExternalCountConfig::new(temp_prefix, max_count_records)
             .with_max_parallel_merges(parallel_workers)
-            .with_memory_bytes(args.memory_budget_bytes.unwrap_or(DEFAULT_SORT_MEMORY)),
-        smoothing: args.smoothing,
+            .with_memory_bytes(args.memory_budget_bytes().unwrap_or(DEFAULT_SORT_MEMORY)),
+        smoothing,
         prune_thresholds,
         limit_vocab,
         interpolate_unigrams: args.interpolate_unigrams,
@@ -137,7 +144,7 @@ fn write_streamed<W: Write>(
     filter: Option<&mut LuaTextFilter>,
     writer: &mut W,
 ) -> Result<(), ExitStatus> {
-    write_header(writer, args)
+    write_header(writer, args, config.smoothing)
         .and_then(|()| CorpusSource::from_args(args).open())
         .map_err(io_error)
         .and_then(|corpus| stream_arpa(corpus, config, filter, writer))
@@ -154,6 +161,7 @@ fn write_intermediate(
     filter: Option<&mut LuaTextFilter>,
     base: &str,
 ) -> Result<(), ExitStatus> {
+    let smoothing = config.smoothing;
     let source = CorpusSource::from_args(args);
     let corpus = source.open().map_err(|err| match source {
         CorpusSource::Text(path) => fail(program, 1, format!("failed to read text {path}: {err}")),
@@ -171,13 +179,13 @@ fn write_intermediate(
             format!("failed to write intermediate {base}: {err}"),
         )
     })?;
-    let Some(path) = &args.arpa_path else {
+    let Some(path) = &args.arpa else {
         return Ok(());
     };
 
     log::info!("writing lmplz ARPA output: path={path}");
     let mut output = create_arpa(program, path)?;
-    write_header(&mut output, args)
+    write_header(&mut output, args, smoothing)
         .map_err(Into::into)
         .and_then(|()| kenlm_core::write_arpa_entries(args.order, entries.iter(), &mut output))
         .map_err(|err| fail(program, 1, format!("failed to write ARPA: {err}")))?;

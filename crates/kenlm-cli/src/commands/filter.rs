@@ -1,104 +1,136 @@
 use std::fs;
 use std::io::{self, BufReader, Read};
+use std::str::FromStr;
 
-use clap::{Arg, ArgAction, Command};
+use clap::Parser;
 use kenlm_core::Model;
 use kenlm_filter::{FilterConfig, FilterMode, parse_vocab};
 
-use crate::commands::shared::string_values;
+use crate::commands::shared::{parse_args, positive_integer, usage_error};
+
+/// Keep only the n-grams of a model that a vocabulary can use
+#[derive(Debug, Parser)]
+#[command(
+    name = "filter",
+    version,
+    override_usage = "filter [copy|single|multiple|union] [context] [phrase] [arpa|raw] [threads:N] [batch_size:N] [vocab:VOCAB] model:MODEL OUTPUT"
+)]
+struct FilterArgs {
+    /// Settings in any order, and the output file
+    ///
+    /// single:       keep what the words of the whole vocabulary allow (default)
+    /// multiple:     write one output for every line of the vocabulary
+    /// union:        keep what any line of the vocabulary allows
+    /// copy:         keep everything
+    /// context:      check only the context of n-grams, not their last word
+    /// phrase:       the vocabulary has phrases; for multiple and union
+    /// arpa, raw:    format of the model (default: arpa)
+    /// vocab:VOCAB   file with the vocabulary (default: stdin)
+    /// model:MODEL   file with the model
+    /// threads:N, batch_size:N   accepted for compatibility
+    #[arg(value_name = "SETTING", required = true, num_args = 3.., verbatim_doc_comment)]
+    settings: Vec<FilterSetting>,
+}
+
+#[derive(Clone, Debug)]
+enum FilterSetting {
+    Mode(FilterMode),
+    Context,
+    Phrase,
+    Arpa,
+    Raw,
+    /// Sizes that only the C++ program needs.
+    Ignored,
+    Vocabulary(String),
+    Model(String),
+    Output(String),
+}
+
+impl FromStr for FilterSetting {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(match raw {
+            "copy" => Self::Mode(FilterMode::Copy),
+            "single" => Self::Mode(FilterMode::Single),
+            "multiple" => Self::Mode(FilterMode::Multiple),
+            "union" => Self::Mode(FilterMode::Union),
+            "context" => Self::Context,
+            "phrase" => Self::Phrase,
+            "arpa" => Self::Arpa,
+            "raw" => Self::Raw,
+            _ => match raw.split_once(':') {
+                Some((name @ ("threads" | "batch_size"), value)) => {
+                    positive_integer(value).map_err(|message| format!("{name} {message}"))?;
+                    Self::Ignored
+                }
+                Some(("vocab", path)) => Self::Vocabulary(path.to_owned()),
+                Some(("model", path)) => Self::Model(path.to_owned()),
+                _ => Self::Output(raw.to_owned()),
+            },
+        })
+    }
+}
 
 pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("filter", String::as_str);
-    let matches = match Command::new("filter")
-        .disable_help_flag(true)
-        .arg(
-            Arg::new("help")
-                .short('h')
-                .long("help")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(Arg::new("token").num_args(0..).allow_hyphen_values(true))
-        .try_get_matches_from(args.clone())
-    {
-        Ok(matches) => matches,
-        Err(err) => {
-            eprintln!("{err}");
-            filter_usage(program);
-            return 2;
-        }
-    };
-    let tokens = string_values(&matches, "token");
-    if matches.get_flag("help") || tokens.len() < 3 {
-        filter_usage(program);
-        return if matches.get_flag("help") { 0 } else { 2 };
+    match parse_args::<FilterArgs>(args, "filter") {
+        Ok((program, options)) => filter(&program, &options),
+        Err(status) => status,
     }
+}
 
+fn filter(program: &str, options: &FilterArgs) -> i32 {
     let mut mode = FilterMode::Single;
     let mut context_only = false;
     let mut raw_format = false;
     let mut phrase_mode = false;
-    let mut vocab_path = None::<String>;
-    let mut model_path = None::<String>;
-    let mut positional = Vec::new();
-    for arg in tokens {
-        if arg == "copy" {
-            mode = FilterMode::Copy;
-        } else if arg == "single" {
-            mode = FilterMode::Single;
-        } else if arg == "multiple" {
-            mode = FilterMode::Multiple;
-        } else if arg == "union" {
-            mode = FilterMode::Union;
-        } else if arg == "context" {
-            context_only = true;
-        } else if arg == "arpa" {
-        } else if arg == "raw" {
-            raw_format = true;
-        } else if arg == "phrase" {
-            phrase_mode = true;
-        } else if arg.starts_with("threads:") {
-            if !valid_positive_compat_value(&arg, "threads:") {
-                eprintln!("{program}: threads must be a positive integer");
-                return 2;
+    let mut vocab_path = None;
+    let mut model_path = None;
+    let mut out_path = None;
+    for setting in &options.settings {
+        let (path, target, name) = match setting {
+            FilterSetting::Mode(new) => {
+                mode = *new;
+                continue;
             }
-        } else if arg.starts_with("batch_size:") {
-            if !valid_positive_compat_value(&arg, "batch_size:") {
-                eprintln!("{program}: batch_size must be a positive integer");
-                return 2;
+            FilterSetting::Context => {
+                context_only = true;
+                continue;
             }
-        } else if let Some(path) = arg.strip_prefix("vocab:") {
-            if vocab_path.replace(path.to_owned()).is_some() {
-                eprintln!("{program}: duplicate vocab input");
-                return 2;
+            FilterSetting::Phrase => {
+                phrase_mode = true;
+                continue;
             }
-        } else if let Some(path) = arg.strip_prefix("model:") {
-            if model_path.replace(path.to_owned()).is_some() {
-                eprintln!("{program}: duplicate model input");
-                return 2;
+            FilterSetting::Raw => {
+                raw_format = true;
+                continue;
             }
-        } else {
-            positional.push(arg);
+            FilterSetting::Arpa | FilterSetting::Ignored => continue,
+            FilterSetting::Vocabulary(path) => (path, &mut vocab_path, "vocab input"),
+            FilterSetting::Model(path) => (path, &mut model_path, "model input"),
+            FilterSetting::Output(path) => (path, &mut out_path, "output"),
+        };
+        if let Some(first) = target.replace(path) {
+            return usage_error::<FilterArgs>(format!("duplicate {name}: {first} and {path}"));
         }
     }
-
-    if positional.len() != 1 || model_path.is_none() {
-        filter_usage(program);
-        return 2;
-    }
+    let Some(model_path) = model_path else {
+        return usage_error::<FilterArgs>("model:MODEL is required");
+    };
+    let Some(out_path) = out_path else {
+        return usage_error::<FilterArgs>("the output file is required");
+    };
     if phrase_mode && !matches!(mode, FilterMode::Multiple | FilterMode::Union) {
-        eprintln!("{program}: phrase constraints currently only work in multiple or union mode");
-        return 2;
+        return usage_error::<FilterArgs>(
+            "phrase constraints currently only work in multiple or union mode",
+        );
     }
-
-    let model_path = model_path.expect("checked above");
-    let out_path = &positional[0];
     log::info!(
         "starting filter: model={model_path} output={out_path} mode={mode:?} raw={raw_format} phrase={phrase_mode} context_only={context_only}"
     );
 
     let vocab_text = match vocab_path {
-        Some(vocab_path) => match fs::read_to_string(&vocab_path) {
+        Some(vocab_path) => match fs::read_to_string(vocab_path) {
             Ok(text) => text,
             Err(err) => {
                 eprintln!("{program}: failed to read vocab {vocab_path}: {err}");
@@ -130,7 +162,7 @@ pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
                         }
                     }
                 }
-                let input = match fs::File::open(&model_path) {
+                let input = match fs::File::open(model_path) {
                     Ok(file) => file,
                     Err(err) => {
                         eprintln!("{program}: failed to read model {model_path}: {err}");
@@ -147,7 +179,7 @@ pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
                     return 1;
                 }
             } else {
-                let input = match fs::File::open(&model_path) {
+                let input = match fs::File::open(model_path) {
                     Ok(file) => file,
                     Err(err) => {
                         eprintln!("{program}: failed to read model {model_path}: {err}");
@@ -176,7 +208,7 @@ pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
         }
         if mode == FilterMode::Multiple {
             for (idx, line) in vocab_text.lines().enumerate() {
-                let input = match fs::File::open(&model_path) {
+                let input = match fs::File::open(model_path) {
                     Ok(file) => file,
                     Err(err) => {
                         eprintln!("{program}: failed to read model {model_path}: {err}");
@@ -202,7 +234,7 @@ pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
                 }
             }
         } else {
-            let input = match fs::File::open(&model_path) {
+            let input = match fs::File::open(model_path) {
                 Ok(file) => file,
                 Err(err) => {
                     eprintln!("{program}: failed to read model {model_path}: {err}");
@@ -230,7 +262,7 @@ pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
         return 0;
     }
 
-    let model = match Model::load(&model_path) {
+    let model = match Model::load(model_path) {
         Ok(model) => model,
         Err(err) => {
             eprintln!("{program}: failed to read model {model_path}: {err}");
@@ -317,45 +349,26 @@ pub fn filter_main(args: impl IntoIterator<Item = String>) -> i32 {
     0
 }
 
-fn valid_positive_compat_value(value: &str, prefix: &str) -> bool {
-    value
-        .strip_prefix(prefix)
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .is_some_and(|parsed| parsed > 0)
+/// Print the target phrases that a phrase table has for every line of a text
+///
+/// The phrase table is read from stdin. `filter` reads the result as phrases.
+#[derive(Debug, Parser)]
+#[command(name = "phrase_table_vocab", version)]
+struct PhraseTableVocabArgs {
+    /// File with the source text
+    #[arg(value_name = "SOURCE_TEXT")]
+    source: String,
 }
 
 pub fn phrase_table_vocab_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("phrase_table_vocab", String::as_str);
-    let matches = match Command::new("phrase_table_vocab")
-        .disable_help_flag(true)
-        .arg(
-            Arg::new("help")
-                .short('h')
-                .long("help")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("source")
-                .num_args(1)
-                .required_unless_present("help"),
-        )
-        .try_get_matches_from(args.clone())
-    {
-        Ok(matches) => matches,
-        Err(err) => {
-            eprintln!("{err}");
-            eprintln!("usage: {program} SOURCE_TEXT < phrase-table");
-            return 2;
-        }
-    };
-    if matches.get_flag("help") {
-        eprintln!("usage: {program} SOURCE_TEXT < phrase-table");
-        return 0;
+    match parse_args::<PhraseTableVocabArgs>(args, "phrase_table_vocab") {
+        Ok((program, options)) => phrase_table_vocab(&program, &options),
+        Err(status) => status,
     }
-    let source_path = matches
-        .get_one::<String>("source")
-        .expect("required by clap");
+}
+
+fn phrase_table_vocab(program: &str, options: &PhraseTableVocabArgs) -> i32 {
+    let source_path = &options.source;
     log::info!("starting phrase_table_vocab: source={source_path}");
     let source = match fs::read_to_string(source_path) {
         Ok(source) => source,
@@ -373,13 +386,4 @@ pub fn phrase_table_vocab_main(args: impl IntoIterator<Item = String>) -> i32 {
     }
     log::info!("finished phrase_table_vocab");
     0
-}
-
-pub(crate) fn filter_usage(program: &str) {
-    eprintln!(
-        "usage: {program} [copy|single|multiple|union] [context] [arpa|raw] [vocab:VOCAB] model:MODEL OUT"
-    );
-    eprintln!(
-        "Rust filter supports ARPA and raw vocab filtering for single/multiple/union-style outputs. If vocab:VOCAB is omitted, vocab is read from stdin."
-    );
 }

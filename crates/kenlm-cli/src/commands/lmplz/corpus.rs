@@ -17,11 +17,11 @@ pub(super) enum CorpusSource<'a> {
 
 impl<'a> CorpusSource<'a> {
     pub(super) fn from_args(args: &'a LmplzArgs) -> Self {
-        match (&args.text_path, &args.text_dir) {
+        match (&args.input.text, &args.input.text_dir) {
             (Some(path), _) => Self::Text(path),
             (None, Some(path)) => Self::TabularDir {
                 path,
-                field: args.text_field.as_deref().unwrap_or_default(),
+                field: args.input.text_field.as_deref().unwrap_or_default(),
             },
             (None, None) => Self::Stdin,
         }

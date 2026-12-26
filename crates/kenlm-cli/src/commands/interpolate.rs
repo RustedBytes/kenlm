@@ -1,103 +1,82 @@
 use std::fs;
 use std::io;
 
-use clap::{Arg, ArgAction, Command};
+use clap::{ArgAction, ArgGroup, Parser};
 use kenlm_core::Model;
 
-use crate::commands::shared::{collect_text_input_lines, string_arg, string_values};
+use crate::commands::shared::{TextInput, collect_text_input_lines, parse_args};
+
+/// Interpolate language models and write the result as ARPA
+///
+/// Models are ARPA files, binary files or the intermediate files of lmplz.
+#[derive(Debug, Parser)]
+#[command(
+    name = "interpolate",
+    version,
+    group = ArgGroup::new("weights")
+        .args(["weight", "tuning", "text_dir"])
+        .required(true),
+    group = ArgGroup::new("heldout").args(["tuning", "text_dir"])
+)]
+struct InterpolateArgs {
+    /// Models to interpolate
+    #[arg(short, long, value_name = "MODEL", num_args = 1.., required = true)]
+    model: Vec<String>,
+    /// Weight of every model
+    #[arg(
+        short,
+        long,
+        value_name = "WEIGHT",
+        num_args = 1..,
+        allow_negative_numbers = true,
+        conflicts_with = "text_field"
+    )]
+    weight: Vec<f64>,
+    /// Choose the weights that suit the text in this file
+    #[arg(short, long, value_name = "FILE")]
+    tuning: Option<String>,
+    /// Choose the weights with the .jsonl, .ndjson and .parquet files in this directory
+    #[arg(long = "text_dir", value_name = "DIR", requires = "text_field")]
+    text_dir: Option<String>,
+    /// Field with the text in the files of --text_dir
+    #[arg(long = "text_field", value_name = "FIELD", requires = "text_dir")]
+    text_field: Option<String>,
+    /// Print the chosen weights and stop
+    #[arg(long = "just_tune", requires = "heldout")]
+    just_tune: bool,
+    /// Accepted for compatibility
+    #[arg(short = 'T', long = "temp_prefix", value_name = "PREFIX")]
+    temp_prefix: Option<String>,
+    /// Accepted for compatibility
+    #[arg(
+        short = 'S',
+        long,
+        alias = "sort_block",
+        value_name = "SIZE",
+        action = ArgAction::Append
+    )]
+    memory: Vec<String>,
+}
 
 pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let program = args.first().map_or("interpolate", String::as_str);
-    let matches = match Command::new("interpolate")
-        .disable_help_flag(true)
-        .arg(Arg::new("model").short('m').long("model").num_args(1..))
-        .arg(Arg::new("weight").short('w').long("weight").num_args(1..))
-        .arg(Arg::new("tuning").short('t').long("tuning").num_args(1))
-        .arg(Arg::new("text-dir").long("text_dir").num_args(1))
-        .arg(Arg::new("text-field").long("text_field").num_args(1))
-        .arg(
-            Arg::new("just-tune")
-                .long("just_tune")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("temp-prefix")
-                .short('T')
-                .long("temp_prefix")
-                .num_args(1),
-        )
-        .arg(
-            Arg::new("memory")
-                .short('S')
-                .long("memory")
-                .alias("sort_block")
-                .num_args(1)
-                .action(ArgAction::Append),
-        )
-        .arg(
-            Arg::new("help")
-                .short('h')
-                .long("help")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(Arg::new("extra").num_args(0..).allow_hyphen_values(true))
-        .try_get_matches_from(args.clone())
-    {
-        Ok(matches) => matches,
-        Err(err) => {
-            eprintln!("{err}");
-            interpolate_usage(program);
-            return 2;
-        }
-    };
-    if matches.get_flag("help") {
-        interpolate_usage(program);
-        return 0;
+    match parse_args::<InterpolateArgs>(args, "interpolate") {
+        Ok((program, options)) => interpolate(&program, &options),
+        Err(status) => status,
     }
-    if matches.contains_id("extra") && !string_values(&matches, "extra").is_empty() {
-        interpolate_usage(program);
-        return 2;
-    }
-    let model_paths = string_values(&matches, "model");
-    let tuning_file = string_arg(&matches, "tuning");
-    let tuning_text_dir = string_arg(&matches, "text-dir");
-    let tuning_text_field = string_arg(&matches, "text-field");
-    let just_tune = matches.get_flag("just-tune");
-    if tuning_file.is_some() && tuning_text_dir.is_some() {
-        eprintln!("{program}: provide -t/--tuning xor --text_dir, not both");
-        return 2;
-    }
-    if tuning_text_dir.is_some() && tuning_text_field.is_none() {
-        eprintln!("{program}: --text_dir requires --text_field");
-        return 2;
-    }
-    if tuning_text_dir.is_none() && tuning_text_field.is_some() {
-        eprintln!("{program}: --text_field requires --text_dir");
-        return 2;
-    }
+}
+
+fn interpolate(program: &str, options: &InterpolateArgs) -> i32 {
+    let InterpolateArgs {
+        model: model_paths,
+        weight,
+        tuning: tuning_file,
+        text_dir: tuning_text_dir,
+        text_field: tuning_text_field,
+        just_tune,
+        ..
+    } = options;
+    let mut weights = weight.clone();
     let has_tuning_input = tuning_file.is_some() || tuning_text_dir.is_some();
-    let mut weights = Vec::<f64>::new();
-    for raw in string_values(&matches, "weight") {
-        if let Ok(weight) = raw.parse::<f64>() {
-            weights.push(weight);
-        } else {
-            eprintln!("{program}: invalid weight {raw}");
-            return 2;
-        }
-    }
-    if model_paths.is_empty() || (weights.is_empty() && !has_tuning_input) {
-        interpolate_usage(program);
-        return 2;
-    }
-    if !weights.is_empty() && has_tuning_input {
-        eprintln!("{program}: provide weights xor tuning input, not both");
-        return 2;
-    }
-    if just_tune && !has_tuning_input {
-        eprintln!("{program}: --just_tune requires -t/--tuning or --text_dir");
-        return 2;
-    }
 
     let use_intermediate = model_paths.iter().all(|path| {
         let marker = format!("{path}.kenlm_intermediate");
@@ -114,7 +93,7 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
     let mut models = Vec::new();
     if !use_intermediate {
         models.reserve(model_paths.len());
-        for path in &model_paths {
+        for path in model_paths {
             match Model::load(path) {
                 Ok(model) => models.push(model),
                 Err(err) => {
@@ -127,7 +106,7 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
     if has_tuning_input {
         let lines = match tuning_file {
             Some(path) => {
-                let heldout = match fs::read_to_string(&path) {
+                let heldout = match fs::read_to_string(path) {
                     Ok(text) => text,
                     Err(err) => {
                         eprintln!("{program}: failed to read tuning file {path}: {err}");
@@ -138,9 +117,11 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
             }
             None => match collect_text_input_lines(
                 program,
-                None,
-                tuning_text_dir.as_deref(),
-                tuning_text_field.as_deref(),
+                &TextInput {
+                    text: None,
+                    text_dir: tuning_text_dir.clone(),
+                    text_field: tuning_text_field.clone(),
+                },
             ) {
                 Some(lines) => lines,
                 None => return 1,
@@ -148,7 +129,7 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
         };
         weights = if use_intermediate {
             match kenlm_interpolate::tune_weights_from_intermediate_heldout(
-                &model_paths,
+                model_paths,
                 lines.iter(),
             ) {
                 Ok(weights) => weights,
@@ -166,7 +147,7 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
                 }
             }
         };
-        if just_tune {
+        if *just_tune {
             println!(
                 "{}",
                 weights
@@ -180,7 +161,7 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
     }
     let (entries, order) = if use_intermediate {
         let entries =
-            match kenlm_interpolate::linear_interpolate_intermediate(&model_paths, &weights) {
+            match kenlm_interpolate::linear_interpolate_intermediate(model_paths, &weights) {
                 Ok(entries) => entries,
                 Err(err) => {
                     eprintln!("{program}: {err}");
@@ -221,13 +202,4 @@ pub fn interpolate_main(args: impl IntoIterator<Item = String>) -> i32 {
         weights
     );
     0
-}
-
-fn interpolate_usage(program: &str) {
-    eprintln!(
-        "usage: {program} -m MODEL... (-w WEIGHT... | -t HELDOUT | --text_dir DIR --text_field FIELD [--just_tune]) [-T TEMP] [-S MEMORY] [--sort_block SIZE] > model.arpa"
-    );
-    eprintln!(
-        "Rust interpolate performs normalized linear ARPA/intermediate interpolation with lightweight heldout tuning. --text_dir reads .jsonl, .ndjson, and .parquet heldout rows from FIELD."
-    );
 }
