@@ -1,5 +1,6 @@
 use crate::model::binary::types::{ProbingBinary, TrieBinary};
-use crate::model::entry::{Entry, EntryIdMap, FastHashMap, NGramEntry};
+use crate::model::entry::NGramEntry;
+use crate::model::ngram_table::NGramTables;
 use crate::model::vocabulary::Vocabulary;
 
 /// An n-gram language model.
@@ -13,8 +14,8 @@ use crate::model::vocabulary::Vocabulary;
 #[derive(Clone, Debug)]
 pub struct Model {
     pub(crate) order: usize,
-    pub(crate) entries: FastHashMap<Vec<String>, Entry>,
-    pub(crate) entry_ids_by_order: Vec<EntryIdMap>,
+    /// Empty for KenLM binary models.
+    pub(crate) ngrams: NGramTables,
     pub(crate) vocab: Vocabulary,
     pub(crate) has_unk: bool,
     pub(crate) unknown_missing_logprob: f32,
@@ -38,10 +39,10 @@ impl Model {
     /// The result is empty for models that were loaded from KenLM binary files.
     pub fn ngrams(&self) -> Vec<NGramEntry> {
         let mut entries = self
-            .entries
+            .ngrams
             .iter()
-            .map(|(words, entry)| NGramEntry {
-                words: words.clone(),
+            .map(|(ids, entry)| NGramEntry {
+                words: self.ngrams.words_of(ids).cloned().collect(),
                 log_prob: entry.prob,
                 backoff: entry.backoff,
             })

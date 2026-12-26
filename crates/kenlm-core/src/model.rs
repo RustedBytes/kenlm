@@ -6,6 +6,7 @@ mod error;
 mod io_util;
 mod language_model;
 mod load;
+mod ngram_table;
 mod rust_binary;
 mod save;
 mod scoring;

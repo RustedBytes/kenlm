@@ -86,7 +86,7 @@ impl<'a> MiddleValues<'a> {
     }
 }
 
-pub(super) fn write_sorted_trie_vocab(bytes: &mut Vec<u8>, vocab: &TrieWriteVocab) {
+pub(super) fn write_sorted_trie_vocab(bytes: &mut Vec<u8>, vocab: &TrieWriteVocab<'_>) {
     write_vec_u64(bytes, vocab.sorted_hashes.len() as u64);
     for hash in &vocab.sorted_hashes {
         write_vec_u64(bytes, *hash);
@@ -96,7 +96,7 @@ pub(super) fn write_sorted_trie_vocab(bytes: &mut Vec<u8>, vocab: &TrieWriteVoca
     }
 }
 
-pub(super) fn write_trie_vocab_strings(bytes: &mut Vec<u8>, vocab: &TrieWriteVocab) {
+pub(super) fn write_trie_vocab_strings(bytes: &mut Vec<u8>, vocab: &TrieWriteVocab<'_>) {
     for word in &vocab.words_by_id {
         bytes.extend_from_slice(word.as_bytes());
         bytes.push(0);
@@ -107,7 +107,7 @@ fn write_vec_u64(bytes: &mut Vec<u8>, value: u64) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
-pub(super) fn write_trie_unigrams(table: &mut [u8], plan: &TrieWritePlan) -> Result<()> {
+pub(super) fn write_trie_unigrams(table: &mut [u8], plan: &TrieWritePlan<'_>) -> Result<()> {
     let starts = plan
         .child_starts
         .get(1)
@@ -128,7 +128,7 @@ pub(super) fn write_trie_unigrams(table: &mut [u8], plan: &TrieWritePlan) -> Res
 /// pointers move to a Bhiksha side table stored in front of the records.
 pub(super) fn write_trie_middle(
     table: &mut [u8],
-    plan: &TrieWritePlan,
+    plan: &TrieWritePlan<'_>,
     quant: Option<&QuantWritePlan>,
     level: usize,
     pointer_bits: Option<u8>,
@@ -164,12 +164,7 @@ pub(super) fn write_trie_middle(
     let total_bits = next_offset + next_bits;
     for (index, node) in nodes.iter().enumerate() {
         let base = index * total_bits;
-        bitpack_set(
-            payload,
-            base,
-            word_bits,
-            u64::from(node.rev_words[level - 1]),
-        );
+        bitpack_set(payload, base, word_bits, u64::from(node.word));
         values.write(payload, base + word_bits, node);
         bitpack_set(
             payload,
@@ -190,7 +185,7 @@ pub(super) fn write_trie_middle(
 
 fn write_array_bhiksha_side_table(
     side_table: &mut [u8],
-    plan: &TrieWritePlan,
+    plan: &TrieWritePlan<'_>,
     level: usize,
     pointer_bits: u8,
 ) -> Result<()> {
@@ -228,7 +223,7 @@ fn write_array_bhiksha_side_table(
 
 pub(super) fn write_trie_longest(
     table: &mut [u8],
-    plan: &TrieWritePlan,
+    plan: &TrieWritePlan<'_>,
     quant: Option<&QuantWritePlan>,
     level: usize,
 ) {
@@ -237,7 +232,7 @@ pub(super) fn write_trie_longest(
     let total_bits = word_bits + value_bits;
     for (index, node) in plan.levels[level].iter().enumerate() {
         let base = index * total_bits;
-        bitpack_set(table, base, word_bits, u64::from(node.rev_words[level - 1]));
+        bitpack_set(table, base, word_bits, u64::from(node.word));
         match quant {
             Some(quant) => bitpack_set(
                 table,

@@ -5,7 +5,7 @@ use crate::model::binary::probing_read::probing_vocab_lookup;
 use crate::model::binary::trie_score::sorted_vocab_lookup;
 use crate::model::entry::FastHashMap;
 
-const UNK: &str = "<unk>";
+pub(crate) const UNK: &str = "<unk>";
 
 /// The words of a [`Model`](crate::Model) and their ids.
 #[derive(Clone, Debug)]
@@ -113,32 +113,9 @@ impl Vocabulary {
         }
     }
 
-    pub(crate) fn from_index_entries(entries: Vec<(u32, String)>) -> Self {
+    pub(crate) fn from_ids(ids: FastHashMap<String, u32>) -> Self {
         Self {
-            words: Words::Map(
-                entries
-                    .into_iter()
-                    .map(|(index, word)| (word, index))
-                    .collect(),
-            ),
-        }
-    }
-
-    pub(crate) fn from_unigrams(unigrams: Vec<String>) -> Self {
-        let mut indices = FastHashMap::default();
-        if unigrams.iter().any(|word| word == UNK) {
-            indices.insert(UNK.to_owned(), 0);
-        }
-        let mut next = 1_u32;
-        for word in unigrams {
-            if indices.contains_key(&word) {
-                continue;
-            }
-            indices.insert(word, next);
-            next += 1;
-        }
-        Self {
-            words: Words::Map(indices),
+            words: Words::Map(ids),
         }
     }
 }

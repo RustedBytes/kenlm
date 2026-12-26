@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
 use crate::model::binary::shared::{parse_count_line, parse_section_header};
 use crate::model::config::Config;
-use crate::model::entry::{Entry, FastHashMap, NGramEntry, build_entry_ids_by_order};
+use crate::model::entry::{Entry, NGramEntry};
 use crate::model::error::{KenlmError, Result};
 use crate::model::language_model::Model;
+use crate::model::ngram_table::NGramTablesBuilder;
 use crate::model::vocabulary::Vocabulary;
 use crate::text::{ARPA_SEPARATORS, split_arpa_fields};
 
@@ -40,18 +41,26 @@ impl Model {
     /// # Errors
     ///
     /// See [`from_arpa_reader`](Self::from_arpa_reader).
-    pub fn from_arpa_reader_with_config<R: BufRead>(reader: R, config: &Config) -> Result<Self> {
+    pub fn from_arpa_reader_with_config<R: BufRead>(
+        mut reader: R,
+        config: &Config,
+    ) -> Result<Self> {
         let mut current_order = None;
-        let mut expected_counts = HashMap::<usize, usize>::new();
-        let mut actual_counts = HashMap::<usize, usize>::new();
-        let mut entries = FastHashMap::default();
-        let mut unigram_order = Vec::<String>::new();
+        let mut expected_counts = BTreeMap::<usize, usize>::new();
+        let mut actual_counts = BTreeMap::<usize, usize>::new();
+        let mut ngrams = NGramTablesBuilder::new();
+        let mut ids = Vec::new();
         let mut max_order = 0usize;
         let mut saw_end = false;
 
-        for (idx, line) in reader.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = line?;
+        let mut line = String::new();
+        let mut line_no = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            line_no += 1;
             let trimmed = line.trim_matches(ARPA_SEPARATORS);
             if trimmed.is_empty() || trimmed == "\\data\\" {
                 continue;
@@ -85,47 +94,12 @@ impl Model {
             let Some(order) = current_order else {
                 continue;
             };
-            let fields: Vec<&str> = split_arpa_fields(trimmed).collect();
-            if fields.len() != order + 1 && fields.len() != order + 2 {
-                return Err(KenlmError::InvalidArpa {
+            parse_ngram(trimmed, order, &mut ngrams, &mut ids).map_err(|message| {
+                KenlmError::InvalidArpa {
                     line: line_no,
-                    message: format!(
-                        "expected probability, {order} token(s), and optional backoff"
-                    ),
-                });
-            }
-            let prob = fields[0]
-                .parse::<f32>()
-                .map_err(|_| KenlmError::InvalidArpa {
-                    line: line_no,
-                    message: format!("invalid probability {:?}", fields[0]),
-                })?;
-            if prob.is_nan() {
-                return Err(KenlmError::InvalidArpa {
-                    line: line_no,
-                    message: "probability is not a number".to_owned(),
-                });
-            }
-            let words = fields[1..=order]
-                .iter()
-                .map(|word| (*word).to_owned())
-                .collect::<Vec<_>>();
-            if order == 1 {
-                unigram_order.push(words[0].clone());
-            }
-            let backoff = if fields.len() == order + 2 {
-                Some(
-                    fields[order + 1]
-                        .parse::<f32>()
-                        .map_err(|_| KenlmError::InvalidArpa {
-                            line: line_no,
-                            message: format!("invalid backoff {:?}", fields[order + 1]),
-                        })?,
-                )
-            } else {
-                None
-            };
-            entries.insert(words, Entry { prob, backoff });
+                    message,
+                }
+            })?;
             *actual_counts.entry(order).or_insert(0) += 1;
         }
 
@@ -147,23 +121,23 @@ impl Model {
             }
         }
 
-        let vocab = Vocabulary::from_unigrams(unigram_order);
+        let ngrams = ngrams.finish();
+        let vocab = Vocabulary::from_ids(ngrams.vocabulary);
         if vocab.is_empty() {
             return Err(KenlmError::EmptyModel);
         }
+        let ngrams = ngrams.tables;
         let has_unk = vocab.contains("<unk>");
-        let entry_ids_by_order = build_entry_ids_by_order(&entries, &vocab);
         log::info!(
             "loaded ARPA model: order={} ngrams={} vocabulary={}",
             max_order,
-            entries.len(),
+            ngrams.len(),
             vocab.len()
         );
 
         Ok(Self {
             order: max_order,
-            entries,
-            entry_ids_by_order,
+            ngrams,
             vocab,
             has_unk,
             unknown_missing_logprob: config.unknown_missing_logprob,
@@ -181,6 +155,60 @@ impl Model {
         self.require_entries()?;
         write_arpa_entries(self.order, self.ngrams().iter(), &mut writer)
     }
+}
+
+/// Parses the line of an n-gram and adds it to `ngrams`. `ids` is a buffer.
+fn parse_ngram(
+    line: &str,
+    order: usize,
+    ngrams: &mut NGramTablesBuilder,
+    ids: &mut Vec<u32>,
+) -> std::result::Result<(), String> {
+    let field_count = || split_arpa_fields(line).count();
+    let expected = [order.saturating_add(1), order.saturating_add(2)];
+    let wrong_count = || format!("expected probability, {order} token(s), and optional backoff");
+    // A wrong number of fields explains why others are invalid.
+    let invalid = |what: &str, field: &str| {
+        if expected.contains(&field_count()) {
+            format!("invalid {what} {field:?}")
+        } else {
+            wrong_count()
+        }
+    };
+
+    let mut fields = split_arpa_fields(line);
+    let field = fields.next().unwrap_or_default();
+    let prob = field
+        .parse::<f32>()
+        .map_err(|_| invalid("probability", field))?;
+    if prob.is_nan() {
+        return Err(if expected.contains(&field_count()) {
+            "probability is not a number".to_owned()
+        } else {
+            wrong_count()
+        });
+    }
+    ids.clear();
+    for word in fields.by_ref().take(order) {
+        ids.push(ngrams.word_id(word).ok_or("too many words")?);
+    }
+    if ids.is_empty() || ids.len() != order {
+        return Err(wrong_count());
+    }
+    let backoff = match fields.next() {
+        Some(field) => Some(
+            field
+                .parse::<f32>()
+                .map_err(|_| invalid("backoff", field))?,
+        ),
+        None => None,
+    };
+    if fields.next().is_some() {
+        return Err(wrong_count());
+    }
+    ngrams
+        .push(ids, Entry { prob, backoff })
+        .ok_or_else(|| "too many n-grams".to_owned())
 }
 
 /// Writes n-grams in ARPA format, sorted within each order.

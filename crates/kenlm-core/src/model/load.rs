@@ -11,9 +11,9 @@ use crate::model::binary::probing_read::probing_vocab_header;
 use crate::model::binary::shared::open_arpa_reader;
 use crate::model::binary::types::{BinaryMetadata, ModelType, ProbingBinary, TrieBinary};
 use crate::model::config::Config;
-use crate::model::entry::{FastHashMap, empty_entry_id_maps};
 use crate::model::error::{KenlmError, Result};
 use crate::model::language_model::Model;
+use crate::model::ngram_table::NGramTables;
 use crate::model::vocabulary::{BinaryVocabulary, Vocabulary};
 
 impl Model {
@@ -199,8 +199,7 @@ fn binary_model(
     );
     Model {
         order: metadata.order,
-        entries: FastHashMap::default(),
-        entry_ids_by_order: empty_entry_id_maps(metadata.order),
+        ngrams: NGramTables::default(),
         vocab,
         has_unk: true,
         unknown_missing_logprob: config.unknown_missing_logprob,

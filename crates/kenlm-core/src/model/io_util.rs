@@ -60,14 +60,16 @@ pub fn bitpack_get(data: &[u8], bit_offset: usize, bit_width: usize) -> u64 {
 /// Panics if the bits are not inside `data` or `bit_width` exceeds 64.
 pub fn bitpack_set(data: &mut [u8], bit_offset: usize, bit_width: usize, value: u64) {
     assert!(bit_width <= 64);
-    for bit in 0..bit_width {
-        let absolute = bit_offset + bit;
-        let byte = absolute / 8;
-        let mask = 1_u8 << (absolute % 8);
-        if ((value >> bit) & 1) == 1 {
-            data[byte] |= mask;
-        } else {
-            data[byte] &= !mask;
-        }
+    if bit_width == 0 {
+        return;
     }
+    let shift = bit_offset % 8;
+    // At most 9 bytes are involved.
+    let length = (shift + bit_width).div_ceil(8);
+    let bytes = &mut data[bit_offset / 8..][..length];
+    let mut window = [0_u8; 16];
+    window[..length].copy_from_slice(bytes);
+    let mask = u128::from(u64::MAX >> (64 - bit_width)) << shift;
+    let window = (u128::from_le_bytes(window) & !mask) | ((u128::from(value) << shift) & mask);
+    bytes.copy_from_slice(&window.to_le_bytes()[..length]);
 }

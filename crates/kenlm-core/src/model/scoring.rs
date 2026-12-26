@@ -4,9 +4,8 @@ use crate::model::entry::Entry;
 use crate::model::error::KenlmError;
 use crate::model::language_model::Model;
 use crate::model::state::{FullScore, State};
+use crate::model::vocabulary::UNK;
 use crate::text::split_tokens;
-
-const UNK: &str = "<unk>";
 
 /// Word ids of the current context, most recent word last.
 struct Context {
@@ -238,9 +237,10 @@ impl Model {
     }
 
     fn entry_id(&self, words: &[u32]) -> Option<Entry> {
-        self.entry_ids_by_order
-            .get(words.len())
-            .and_then(|entries| entries.get(words))
-            .copied()
+        // Without `<unk>` in the vocabulary the id 0 is not a word.
+        if !self.has_unk && words.contains(&0) {
+            return None;
+        }
+        self.ngrams.get(words)
     }
 }

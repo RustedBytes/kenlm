@@ -24,18 +24,34 @@ pub fn split_tokens(text: &str) -> impl Iterator<Item = &str> {
 pub(crate) const ARPA_SEPARATORS: [char; 4] = [' ', '\t', '\r', '\n'];
 
 pub(crate) fn split_arpa_fields(line: &str) -> impl Iterator<Item = &str> {
-    line.split(ARPA_SEPARATORS)
-        .filter(|field| !field.is_empty())
+    // Looking at bytes instead of characters matters for the time to load.
+    let is_separator = |byte: u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+    let mut rest = line;
+    std::iter::from_fn(move || {
+        let start = rest.bytes().position(|byte| !is_separator(byte))?;
+        let field = &rest[start..];
+        let end = field.bytes().position(is_separator).unwrap_or(field.len());
+        let (field, tail) = field.split_at(end);
+        rest = tail;
+        Some(field)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_tokens;
+    use super::{split_arpa_fields, split_tokens};
 
     #[test]
     fn only_ascii_whitespace_separates_tokens() {
         let tokens = split_tokens(" a\u{a0}b\tc\u{2003}d\x0be\0f \r\n").collect::<Vec<_>>();
         assert_eq!(tokens, ["a\u{a0}b", "c\u{2003}d", "e", "f"]);
         assert_eq!(split_tokens(" \t").count(), 0);
+    }
+
+    #[test]
+    fn arpa_fields_keep_everything_but_separators() {
+        let fields = split_arpa_fields("\t-1  a\u{a0}b\t\u{457}\x0b \r\n").collect::<Vec<_>>();
+        assert_eq!(fields, ["-1", "a\u{a0}b", "\u{457}\x0b"]);
+        assert_eq!(split_arpa_fields(" \t\r").count(), 0);
     }
 }

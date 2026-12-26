@@ -3,6 +3,13 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- `query` adds up the total in double precision. The total and the perplexity
+  of large corpora were slightly wrong.
+- Loading ARPA files and `build_binary` are several times faster and need about
+  a tenth of the memory.
+
 ## [0.1.0] - 2026-12-26
 
 First release, on crates.io and GitHub.

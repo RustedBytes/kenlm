@@ -14,7 +14,7 @@ use crate::model::binary::probing_read::{
     probing_vocab_lookup, probing_vocab_lookup_bytes, probing_vocab_table_entry,
     probing_vocab_table_lookup,
 };
-use crate::model::binary::probing_write::{build_probing_vocab, probing_key_for_words};
+use crate::model::binary::probing_write::probing_key;
 use crate::model::binary::shared::{
     BINARY_MAGIC_BYTES, BINARY_SANITY_MAGIC_SIZE, BINARY_SANITY_SIZE, FIXED_WIDTH_PARAMETERS_SIZE,
     PROBING_LONGEST_ENTRY_SIZE, PROBING_MIDDLE_ENTRY_SIZE, PROBING_PROB_BACKOFF_SIZE,
@@ -1016,8 +1016,7 @@ ngram 2=1
     let a_rest = f32::from_le_bytes(bytes[a_offset + 8..a_offset + 12].try_into().unwrap());
     assert!((a_rest - lower_unigram.score_ngram_words(&["a".to_owned()])).abs() < 0.000001);
 
-    let vocab = build_probing_vocab(&high).unwrap();
-    let key = probing_key_for_words(&["a".to_owned(), "b".to_owned()], &vocab.ids).unwrap();
+    let key = probing_key(&["a", "b"].map(|word| high.vocabulary().index(word).unwrap()));
     let (middle_offset, middle_size) = layout.middle_table_offsets[0];
     let (weights, independent_left) = probing_middle_table_lookup_weights(
         &bytes[middle_offset..middle_offset + middle_size],
@@ -1410,7 +1409,7 @@ fn binary_models_refuse_conversion() {
 }
 
 #[test]
-fn bit_reads_match_a_bitwise_reference() {
+fn bit_access_matches_a_bitwise_reference() {
     let data = (0..40_u32)
         .map(|index| (index.wrapping_mul(97) ^ (index << 3)) as u8)
         .collect::<Vec<_>>();
@@ -1421,6 +1420,15 @@ fn bit_reads_match_a_bitwise_reference() {
                 value | (u64::from((data[position / 8] >> (position % 8)) & 1) << bit)
             });
             assert_eq!(bitpack_get(&data, offset, width), expected);
+
+            // Writes change these bits and no others.
+            let mut written = data.clone();
+            bitpack_set(&mut written, offset, width, !expected);
+            for position in 0..data.len() * 8 {
+                let bit = |bytes: &[u8]| (bytes[position / 8] >> (position % 8)) & 1;
+                let inside = (offset..offset + width).contains(&position);
+                assert_eq!(bit(&data) != bit(&written), inside);
+            }
         }
     }
 }

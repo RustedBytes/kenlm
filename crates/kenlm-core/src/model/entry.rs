@@ -1,11 +1,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::model::vocabulary::Vocabulary;
-
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
-
-pub(crate) type EntryIdMap = FastHashMap<Box<[u32]>, Entry>;
 
 pub(crate) struct FnvHasher(u64);
 
@@ -49,29 +45,4 @@ impl Entry {
     pub(crate) fn backoff_or_zero(self) -> f32 {
         self.backoff.unwrap_or(0.0)
     }
-}
-
-pub(crate) fn build_entry_ids_by_order(
-    entries: &FastHashMap<Vec<String>, Entry>,
-    vocab: &Vocabulary,
-) -> Vec<EntryIdMap> {
-    let order = entries.keys().map(Vec::len).max().unwrap_or(0);
-    let mut entry_ids_by_order = empty_entry_id_maps(order);
-    for (words, entry) in entries {
-        let Some(ids) = words
-            .iter()
-            .map(|word| vocab.index(word))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        if let Some(bucket) = entry_ids_by_order.get_mut(ids.len()) {
-            bucket.insert(ids.into_boxed_slice(), *entry);
-        }
-    }
-    entry_ids_by_order
-}
-
-pub(crate) fn empty_entry_id_maps(order: usize) -> Vec<EntryIdMap> {
-    (0..=order).map(|_| EntryIdMap::default()).collect()
 }
