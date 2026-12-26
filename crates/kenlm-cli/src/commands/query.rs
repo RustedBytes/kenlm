@@ -2,9 +2,11 @@ use std::io::{self, Write};
 
 use clap::{Arg, ArgAction, Command};
 use kenlm_core::{Config, LoadMethod, Model};
+use rayon::prelude::*;
 
 use crate::commands::shared::{
-    add_text_input_args, process_text_input_lines, string_arg, validate_text_input_args,
+    add_text_input_args, configure_threads, positive_integer, process_text_input_batches,
+    process_text_input_lines, string_arg, validate_text_input_args, without_line_end,
 };
 
 pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
@@ -20,7 +22,8 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
             )
             .arg(Arg::new("flush").short('b').action(ArgAction::SetTrue))
             .arg(Arg::new("verbosity").short('v').num_args(1))
-            .arg(Arg::new("load-mode").short('l').num_args(1)),
+            .arg(Arg::new("load-mode").short('l').num_args(1))
+            .arg(Arg::new("threads").long("threads").num_args(1)),
     )
     .arg(
         Arg::new("help")
@@ -51,6 +54,10 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
         return 0;
     }
 
+    let threads = match positive_integer(program, &matches, "threads", "--threads") {
+        Ok(threads) => threads,
+        Err(status) => return status,
+    };
     let sentence_context = !matches.get_flag("no-sentence-context");
     let flush = matches.get_flag("flush");
     let mut print_word = false;
@@ -134,6 +141,16 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
         }
     };
 
+    if let Err(status) = configure_threads(program, threads) {
+        return status;
+    }
+    let options = ScoreOptions {
+        model: &model,
+        sentence_context,
+        print_word,
+        print_sentence,
+    };
+    let parallel = threads != Some(1);
     let stdout = io::stdout();
     let mut out = stdout.lock();
     // Rounding errors would add up in f32.
@@ -141,53 +158,39 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
     let mut total_oov = 0_u64;
     let mut total_tokens = 0_u64;
     let mut sentence_count = 0_u64;
-    let processed = process_text_input_lines(
+    let processed = process_text_input_batches(
         program,
         text_path.as_deref(),
         text_dir.as_deref(),
         text_field.as_deref(),
-        |sentence| {
-            sentence_count += 1;
-            let scores = model.full_scores(&sentence, sentence_context, sentence_context);
-            let mut sentence_score = 0.0_f32;
-            let mut words = kenlm_core::split_tokens(&sentence);
-            for score in &scores {
-                let word = words.next().unwrap_or("</s>");
-                sentence_score += score.log_prob;
-                total_tokens += 1;
-                if score.oov {
-                    total_oov += 1;
+        |batch| {
+            let sentences = batch
+                .split_inclusive('\n')
+                .map(without_line_end)
+                .collect::<Vec<_>>();
+            // Threads do not pay off for a few sentences.
+            let results = if parallel && sentences.len() > SENTENCES_PER_TASK {
+                sentences
+                    .par_chunks(SENTENCES_PER_TASK)
+                    .map(|sentences| options.score(sentences))
+                    .collect::<Vec<_>>()
+            } else {
+                vec![options.score(&sentences)]
+            };
+            sentence_count += sentences.len() as u64;
+            for result in results {
+                // One by one, so that the sum does not depend on the batches.
+                for score in result.totals {
+                    total_score += f64::from(score);
                 }
-                if print_word {
-                    let vocab_id = if score.oov {
-                        0
-                    } else {
-                        model.vocabulary().index(word).unwrap_or(0)
-                    };
-                    if writeln!(
-                        out,
-                        "{word}={vocab_id} {} {:.10}",
-                        score.ngram_length, score.log_prob
-                    )
-                    .is_err()
-                    {
-                        return false;
-                    }
+                total_oov += result.oov;
+                total_tokens += result.tokens;
+                if out.write_all(&result.output).is_err() {
+                    return false;
                 }
             }
-            total_score += f64::from(sentence_score);
-            if print_sentence
-                && writeln!(
-                    out,
-                    "Total: {:.10} OOV: {}",
-                    sentence_score,
-                    scores.iter().filter(|score| score.oov).count()
-                )
-                .is_err()
-            {
-                return false;
-            }
-            !flush || out.flush().is_ok()
+            // Nobody should wait for results until there is more input.
+            out.flush().is_ok()
         },
     );
     if !processed {
@@ -207,6 +210,63 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
     }
     log::info!("finished query: sentences={sentence_count} tokens={total_tokens} oov={total_oov}");
     0
+}
+
+/// Few enough to share the work evenly, many enough to be worth a task.
+const SENTENCES_PER_TASK: usize = 128;
+
+struct ScoreOptions<'a> {
+    model: &'a Model,
+    sentence_context: bool,
+    print_word: bool,
+    print_sentence: bool,
+}
+
+/// The results for some consecutive sentences.
+#[derive(Default)]
+struct Scored {
+    output: Vec<u8>,
+    /// Log10 probability of every sentence.
+    totals: Vec<f32>,
+    tokens: u64,
+    oov: u64,
+}
+
+impl ScoreOptions<'_> {
+    fn score(&self, sentences: &[&str]) -> Scored {
+        let mut scorer = self.model.scorer();
+        let mut result = Scored::default();
+        for sentence in sentences {
+            let scores = scorer.full_scores(sentence, self.sentence_context, self.sentence_context);
+            if self.print_word {
+                let words = kenlm_core::split_tokens(sentence).chain(["</s>"]);
+                for (score, word) in scores.iter().zip(words) {
+                    let vocab_id = if score.oov {
+                        0
+                    } else {
+                        self.model.vocabulary().index(word).unwrap_or(0)
+                    };
+                    // Writing to memory does not fail.
+                    let _ = writeln!(
+                        result.output,
+                        "{word}={vocab_id} {} {:.10}",
+                        score.ngram_length, score.log_prob
+                    );
+                }
+            }
+            let total = scores
+                .iter()
+                .fold(0.0_f32, |total, score| total + score.log_prob);
+            let oov = scores.iter().filter(|score| score.oov).count();
+            if self.print_sentence {
+                let _ = writeln!(result.output, "Total: {total:.10} OOV: {oov}");
+            }
+            result.totals.push(total);
+            result.tokens += scores.len() as u64;
+            result.oov += oov as u64;
+        }
+        result
+    }
 }
 
 pub fn fragment_main(args: impl IntoIterator<Item = String>) -> i32 {
@@ -295,10 +355,10 @@ fn fragment_usage(program: &str) {
 
 pub(crate) fn query_usage(program: &str) {
     eprintln!(
-        "usage: {program} [-b] [-n] [-v summary|sentence|word] [-l lazy|populate|read|parallel] [--text CORPUS | --text_dir DIR --text_field FIELD] MODEL < sentences"
+        "usage: {program} [-b] [-n] [-v summary|sentence|word] [-l lazy|populate|read|parallel] [--threads N] [--text CORPUS | --text_dir DIR --text_field FIELD] MODEL < sentences"
     );
     eprintln!(
-        "-l chooses how to load binary models: map them lazily, map and populate them (default), or read them into memory."
+        "-l chooses how to load binary models: map them lazily, map and populate them (default), or read them into memory. --threads defaults to the number of processors; the output does not depend on it."
     );
     eprintln!(
         "Rust query prints sentence scores. --text_dir reads .jsonl, .ndjson, and .parquet files from FIELD."

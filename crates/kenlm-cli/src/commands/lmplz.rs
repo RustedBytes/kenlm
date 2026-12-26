@@ -12,6 +12,7 @@ use kenlm_build::{
 };
 
 use crate::commands::lua_filter::LuaTextFilter;
+use crate::commands::shared::configure_threads;
 use args::{ExitStatus, LmplzArgs, fail};
 use corpus::{CorpusSource, estimate_entries, io_error, stream_arpa};
 use output::{create_arpa, smoothing_name, write_header};
@@ -29,18 +30,7 @@ pub fn lmplz_main(args: impl IntoIterator<Item = String>) -> i32 {
 }
 
 fn run(program: &str, args: &LmplzArgs) -> Result<(), ExitStatus> {
-    if let Some(threads) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global()
-            .map_err(|err| {
-                fail(
-                    program,
-                    1,
-                    format!("failed to configure --threads {threads}: {err}"),
-                )
-            })?;
-    }
+    configure_threads(program, args.threads)?;
     args.validate(program)?;
     kenlm_build::clear_shutdown_request();
     if let Err(err) = install_lmplz_shutdown_handler() {

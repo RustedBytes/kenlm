@@ -156,6 +156,47 @@ fn lmplz_accepts_options_after_discount_fallback() {
 }
 
 #[test]
+fn query_output_does_not_depend_on_threads() {
+    let query = env!("CARGO_BIN_EXE_query");
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lm/test.arpa");
+    let corpus = (0..3000)
+        .map(|line| ["looking on a little", "more unknown", "", "a\r"][line % 4].to_owned() + "\n")
+        .collect::<String>()
+        + "looking";
+    let run = |threads| run_with_stdin(query, &["--threads", threads, model], &corpus);
+    let expected = run("1");
+    assert_success(&expected);
+    let text = String::from_utf8_lossy(&expected.stdout);
+    assert!(text.contains("Summary: sentences=3001 "));
+    assert_eq!(run("4").stdout, expected.stdout);
+
+    let output = run("0");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--threads must be"));
+}
+
+#[test]
+fn query_answers_before_the_input_ends() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_query"))
+        .args(["-v", "sentence"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../lm/test.arpa"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    for _ in 0..2 {
+        stdin.write_all(b"looking on\n").unwrap();
+        let mut answer = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut answer).unwrap();
+        assert!(answer.starts_with("Total: "), "{answer}");
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn query_totals_stay_exact_for_long_corpora() {
     let query = env!("CARGO_BIN_EXE_query");
     let model = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lm/test.arpa");

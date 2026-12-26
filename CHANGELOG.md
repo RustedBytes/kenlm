@@ -7,6 +7,9 @@ All crates of the workspace share one version and follow
 
 - `query` adds up the total in double precision. The total and the perplexity
   of large corpora were slightly wrong.
+- `query` scores with all processors. `--threads` limits them.
+- Scoring with KenLM binary files is faster, and the new `Scorer` keeps its
+  buffers between sentences.
 - Loading ARPA files and `build_binary` are several times faster and need about
   a tenth of the memory.
 

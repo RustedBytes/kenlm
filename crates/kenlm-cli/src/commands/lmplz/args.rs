@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use kenlm_build::{DiscountConfig, Smoothing};
 
-use crate::commands::shared::{parse_lmplz_size, string_arg, string_values};
+use crate::commands::shared::{parse_lmplz_size, positive_integer, string_arg, string_values};
 
 /// Process exit status of a run that stopped early. Whoever creates it has
 /// already reported the reason on stderr.
@@ -238,25 +238,6 @@ fn lmplz_command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(Arg::new("extra").num_args(0..).allow_hyphen_values(true))
-}
-
-fn positive_integer(
-    program: &str,
-    matches: &ArgMatches,
-    id: &str,
-    label: &str,
-) -> Result<Option<usize>, ExitStatus> {
-    let Some(raw) = matches.get_one::<String>(id) else {
-        return Ok(None);
-    };
-    match raw.parse::<usize>() {
-        Ok(value) if value > 0 => Ok(Some(value)),
-        _ => Err(fail(
-            program,
-            2,
-            format!("{label} must be a positive integer"),
-        )),
-    }
 }
 
 /// When several smoothing options are given, the last one checked here wins.
