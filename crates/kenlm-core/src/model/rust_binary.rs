@@ -237,7 +237,7 @@ fn parse(bytes: &[u8], config: &Config) -> Option<Model> {
             [1] => Some(fields.f32()?),
             _ => return None,
         };
-        ngrams.push(&ids, Entry { prob, backoff })?;
+        ngrams.push(&ids, Entry::new(prob, backoff))?;
     }
     let known_words = u32::try_from(words.len()).ok()?;
     let finished = ngrams.finish_numbered(known_words, has_unk);

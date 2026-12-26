@@ -56,7 +56,7 @@ pub(crate) fn open_arpa_reader(path: &Path) -> Result<Box<dyn BufRead>> {
         }
         _ => Box::new(file),
     };
-    Ok(Box::new(BufReader::new(reader)))
+    Ok(Box::new(BufReader::with_capacity(1 << 16, reader)))
 }
 
 fn compressed_extension_disabled(extension: &str) -> bool {

@@ -229,18 +229,31 @@ impl Buckets {
         index as usize
     }
 
-    /// Finds the entry of a key, which its first 8 bytes hold. Keys are not 0.
+    /// Finds the entry of a key, which its first 8 bytes hold.
     pub(crate) fn find<const SIZE: usize>(self, table: &[u8], key: u64) -> Option<&[u8; SIZE]> {
+        match self.find_slot::<SIZE>(table, key)? {
+            (offset, true) => table.get(offset..)?.first_chunk(),
+            (_, false) => None,
+        }
+    }
+
+    /// Returns the offset of the entry of a key, or that of the free slot where
+    /// it belongs, and whether the entry exists. The key 0 marks free slots, so
+    /// it has none.
+    pub(crate) fn find_slot<const SIZE: usize>(
+        self,
+        table: &[u8],
+        key: u64,
+    ) -> Option<(usize, bool)> {
+        if key == 0 {
+            return None;
+        }
         let (entries, _) = table.as_chunks::<SIZE>();
         let mut bucket = self.index(key);
         for _ in 0..self.count {
-            let entry = entries.get(bucket)?;
-            let found = u64::from_le_bytes(*entry.first_chunk()?);
-            if found == key {
-                return (key != 0).then_some(entry);
-            }
-            if found == 0 {
-                return None;
+            let found = u64::from_le_bytes(*entries.get(bucket)?.first_chunk()?);
+            if found == key || found == 0 {
+                return Some((bucket * SIZE, found == key));
             }
             bucket += 1;
             if bucket == entries.len() {

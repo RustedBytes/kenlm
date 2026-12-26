@@ -94,12 +94,16 @@ impl Model {
             let Some(order) = current_order else {
                 continue;
             };
-            parse_ngram(trimmed, order, &mut ngrams, &mut ids).map_err(|message| {
-                KenlmError::InvalidArpa {
+            parse_ngram(trimmed, order, &mut ids, |word| ngrams.word_id(word))
+                .and_then(|entry| {
+                    ngrams
+                        .push(&ids, entry)
+                        .ok_or_else(|| "too many n-grams".to_owned())
+                })
+                .map_err(|message| KenlmError::InvalidArpa {
                     line: line_no,
                     message,
-                }
-            })?;
+                })?;
             *actual_counts.entry(order).or_insert(0) += 1;
         }
 
@@ -157,13 +161,14 @@ impl Model {
     }
 }
 
-/// Parses the line of an n-gram and adds it to `ngrams`. `ids` is a buffer.
-fn parse_ngram(
+/// Parses the line of an n-gram. `ids` receives what `word_id` returns for its
+/// words.
+pub(crate) fn parse_ngram(
     line: &str,
     order: usize,
-    ngrams: &mut NGramTablesBuilder,
     ids: &mut Vec<u32>,
-) -> std::result::Result<(), String> {
+    mut word_id: impl FnMut(&str) -> Option<u32>,
+) -> std::result::Result<Entry, String> {
     let field_count = || split_arpa_fields(line).count();
     let expected = [order.saturating_add(1), order.saturating_add(2)];
     let wrong_count = || format!("expected probability, {order} token(s), and optional backoff");
@@ -190,7 +195,7 @@ fn parse_ngram(
     }
     ids.clear();
     for word in fields.by_ref().take(order) {
-        ids.push(ngrams.word_id(word).ok_or("too many words")?);
+        ids.push(word_id(word).ok_or("too many words")?);
     }
     if ids.is_empty() || ids.len() != order {
         return Err(wrong_count());
@@ -206,9 +211,7 @@ fn parse_ngram(
     if fields.next().is_some() {
         return Err(wrong_count());
     }
-    ngrams
-        .push(ids, Entry { prob, backoff })
-        .ok_or_else(|| "too many n-grams".to_owned())
+    Ok(Entry::new(prob, backoff))
 }
 
 /// Writes n-grams in ARPA format, sorted within each order.

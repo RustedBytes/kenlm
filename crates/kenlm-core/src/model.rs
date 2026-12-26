@@ -1,6 +1,8 @@
 mod arpa;
+mod arpa_stream;
 mod binary;
 mod config;
+mod convert;
 mod entry;
 mod error;
 mod io_util;
@@ -16,6 +18,7 @@ mod vocabulary;
 pub use arpa::*;
 pub use binary::*;
 pub use config::*;
+pub use convert::*;
 pub use entry::*;
 pub use error::*;
 pub use io_util::*;

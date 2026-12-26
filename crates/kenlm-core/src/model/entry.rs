@@ -35,14 +35,30 @@ pub struct NGramEntry {
     pub backoff: Option<f32>,
 }
 
+/// The scores of an n-gram in 8 bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
     pub(crate) prob: f32,
-    pub(crate) backoff: Option<f32>,
+    /// Has the bits [`NO_BACKOFF`] if there is none.
+    backoff: f32,
 }
 
+/// A NaN that parsing and arithmetic do not produce.
+const NO_BACKOFF: u32 = 0x7fff_ffff;
+
 impl Entry {
+    pub(crate) fn new(prob: f32, backoff: Option<f32>) -> Self {
+        Self {
+            prob,
+            backoff: backoff.unwrap_or(f32::from_bits(NO_BACKOFF)),
+        }
+    }
+
+    pub(crate) fn backoff(self) -> Option<f32> {
+        (self.backoff.to_bits() != NO_BACKOFF).then_some(self.backoff)
+    }
+
     pub(crate) fn backoff_or_zero(self) -> f32 {
-        self.backoff.unwrap_or(0.0)
+        self.backoff().unwrap_or(0.0)
     }
 }

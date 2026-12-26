@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 
+use crate::model::arpa_stream::ArpaStream;
 use crate::model::binary::layout::{probing_search_layout, sorted_vocab_size, trie_search_layout};
 use crate::model::binary::metadata::{
     is_rust_binary, probing_binary_layout, read_binary_metadata, recognize_binary,
@@ -13,7 +14,7 @@ use crate::model::binary::probing_read::{
     probing_vocab_bucket_count, probing_vocab_header, probing_vocab_lookup,
     probing_vocab_lookup_bytes, probing_vocab_table_entry, probing_vocab_table_lookup,
 };
-use crate::model::binary::probing_write::probing_key;
+use crate::model::binary::probing_write::{probing_key, stream_probing_binary};
 use crate::model::binary::shared::{
     BINARY_MAGIC_BYTES, BINARY_SANITY_MAGIC_SIZE, BINARY_SANITY_SIZE, FIXED_WIDTH_PARAMETERS_SIZE,
     PROBING_LONGEST_ENTRY_SIZE, PROBING_MIDDLE_ENTRY_SIZE, PROBING_PROB_BACKOFF_SIZE,
@@ -25,6 +26,7 @@ use crate::model::binary::types::{
     BinaryMetadata, ModelType, ProbingProbBackoff, ProbingVocabEntry, ProbingVocabHeader,
 };
 use crate::model::config::{Config, LoadMethod};
+use crate::model::convert::{BinaryFormat, convert_model};
 use crate::model::error::KenlmError;
 use crate::model::io_util::{bitpack_get, bitpack_set, murmur_hash64a};
 use crate::model::language_model::Model;
@@ -1412,5 +1414,102 @@ fn version_one_rust_binaries_still_load_and_reject_huge_orders() {
         Model::load(&path),
         Err(KenlmError::InvalidRustBinary)
     ));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Converts an ARPA file with and without a model in memory. Returns whether the
+/// file could be converted while reading it.
+fn assert_conversions_agree(directory: &Path, arpa: &Path) -> bool {
+    let (converted, expected) = (directory.join("converted"), directory.join("expected"));
+    let config = Config::default();
+    let model = Model::load(arpa).unwrap();
+    let probing = BinaryFormat::Probing { multiplier: 1.5 };
+    convert_model(arpa, &converted, probing, true, &config).unwrap();
+    model.write_kenlm_probing_binary(&expected).unwrap();
+    assert!(fs::read(&converted).unwrap() == fs::read(&expected).unwrap());
+    for quantization in [None, Some((5, 4))] {
+        for pointer_bits in [None, Some(3)] {
+            let format = BinaryFormat::Trie {
+                quantization,
+                pointer_bits,
+            };
+            convert_model(arpa, &converted, format, false, &config).unwrap();
+            match (quantization, pointer_bits) {
+                (None, None) => model.write_kenlm_trie_binary_with_options(&expected, false),
+                (None, Some(pointer)) => {
+                    model.write_kenlm_array_trie_binary_with_options(&expected, pointer, false)
+                }
+                (Some((prob, backoff)), None) => model
+                    .write_kenlm_quant_trie_binary_with_options(&expected, prob, backoff, false),
+                (Some((prob, backoff)), Some(pointer)) => model
+                    .write_kenlm_quant_array_trie_binary_with_options(
+                        &expected, prob, backoff, pointer, false,
+                    ),
+            }
+            .unwrap();
+            assert!(fs::read(&converted).unwrap() == fs::read(&expected).unwrap());
+        }
+    }
+    let Ok((mut stream, unigrams)) = ArpaStream::open(arpa, -100.0) else {
+        return false;
+    };
+    stream_probing_binary(&mut stream, &unigrams, 1.5, true).is_ok() && stream.finish().is_ok()
+}
+
+#[test]
+fn conversion_while_reading_gives_the_same_files() {
+    let directory = test_directory("convert");
+    let arpa = directory.join("model.arpa");
+    let regular = "\\data\\\nngram 1=4\nngram 2=3\nngram 3=2\n\n\\1-grams:\n-1\t<unk>\n\
+        -1\t<s>\t-0.5\n-2\ta\t-0.25\n-1.5\tb\t0\n\n\\2-grams:\n-0.5\t<s> a\t-0.1\n\
+        -0.75\ta b\t-0.2\n-0.3\tb b\n\n\\3-grams:\n-0.1\t<s> a b\n-0.2\ta b b\n\n\\end\\\n";
+    fs::write(&arpa, regular).unwrap();
+    assert!(assert_conversions_agree(&directory, &arpa));
+
+    let irregular = [
+        // A repeated n-gram.
+        regular.replace("-0.3\tb b", "-0.3\ta b"),
+        // Words without a unigram.
+        regular.replace("-0.3\tb b", "-0.3\tx b"),
+        // Counts that are missing.
+        regular.replace("ngram 2=3\n", ""),
+        // A repeated unigram.
+        regular.replace("-1\t<s>\t-0.5", "-1\ta\t-0.5"),
+    ];
+    for text in irregular {
+        assert_ne!(text, regular);
+        fs::write(&arpa, &text).unwrap();
+        assert!(!assert_conversions_agree(&directory, &arpa), "{text}");
+    }
+    // Trigrams without the bigram that ends them fit into hash tables only.
+    let pruned = regular
+        .replace("ngram 2=3", "ngram 2=2")
+        .replace("-0.3\tb b\n", "");
+    fs::write(&arpa, &pruned).unwrap();
+    assert!(assert_conversions_agree(&directory, &arpa));
+
+    for fixture in ["../../lm/test.arpa", "../../lm/test_nounk.arpa"] {
+        assert!(assert_conversions_agree(&directory, Path::new(fixture)));
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn conversion_reports_damaged_files_without_using_their_counts() {
+    let directory = test_directory("convert-damaged");
+    let arpa = directory.join("model.arpa");
+    let text = "\\data\\\nngram 1=99999999999999\n\n\\1-grams:\n-1\ta\n\n\\end\\\n";
+    fs::write(&arpa, text).unwrap();
+    let output = directory.join("output");
+    let error = convert_model(
+        &arpa,
+        &output,
+        BinaryFormat::Probing { multiplier: 1.5 },
+        true,
+        &Config::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("count mismatch"), "{error}");
+    assert!(!output.exists());
     fs::remove_dir_all(&directory).unwrap();
 }

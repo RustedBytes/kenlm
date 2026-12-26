@@ -274,11 +274,7 @@ mod tests {
                 .split(' ')
                 .map(|word| builder.word_id(word).unwrap())
                 .collect::<Vec<_>>();
-            let entry = Entry {
-                prob: *prob,
-                backoff: None,
-            };
-            builder.push(&ids, entry).unwrap();
+            builder.push(&ids, Entry::new(*prob, None)).unwrap();
         }
         builder.finish()
     }

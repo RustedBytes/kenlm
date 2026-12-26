@@ -1,8 +1,10 @@
+use std::{fs, io};
+
 use clap::{Arg, ArgAction, Command};
 use kenlm_core::format::{
     ModelType, is_rust_binary, probing_binary_layout, read_binary_metadata, trie_binary_layout,
 };
-use kenlm_core::{Config, Model};
+use kenlm_core::{BinaryFormat, Config, KenlmError, Model, convert_model};
 
 use crate::commands::shared::{parse_lmplz_size, string_values};
 
@@ -313,6 +315,40 @@ fn build_binary_write(
         return 1;
     }
 
+    let format = match kind {
+        BuildBinaryKind::Probing if options.rest_lower_files.is_none() => {
+            Some(BinaryFormat::Probing {
+                multiplier: options.probing_multiplier,
+            })
+        }
+        BuildBinaryKind::Trie => Some(BinaryFormat::Trie {
+            quantization: options
+                .prob_bits
+                .map(|bits| (bits, options.backoff_bits.unwrap_or(bits))),
+            pointer_bits: options.pointer_bits,
+        }),
+        _ => None,
+    };
+    if let Some(format) = format {
+        let result = convert_model(
+            input,
+            output,
+            format,
+            options.include_vocab,
+            &options.config,
+        );
+        if let Err(err) = result {
+            if is_input_error(&err, input) {
+                eprintln!("{program}: failed to load {input}: {err}");
+            } else {
+                eprintln!("{program}: failed to write {output}: {err}");
+            }
+            return 1;
+        }
+        log::info!("finished build_binary: output={output}");
+        return 0;
+    }
+
     let model = match Model::load_with_config(input, &options.config) {
         Ok(model) => model,
         Err(err) => {
@@ -320,72 +356,25 @@ fn build_binary_write(
             return 1;
         }
     };
-    let write_result = match kind {
-        BuildBinaryKind::Rust => model.write_rust_binary(output),
-        BuildBinaryKind::Probing => {
-            if let Some(rest_lower_files) = &options.rest_lower_files {
-                let lower_models = match load_rest_lower_models(program, rest_lower_files) {
-                    Ok(models) => models,
-                    Err(code) => return code,
-                };
-                model.write_kenlm_rest_probing_binary_with_lower_options(
-                    output,
-                    &lower_models,
-                    options.probing_multiplier,
-                    options.include_vocab,
-                )
-            } else {
-                model.write_kenlm_probing_binary_with_options(
-                    output,
-                    options.probing_multiplier,
-                    options.include_vocab,
-                )
-            }
-        }
-        BuildBinaryKind::RestProbing => {
-            if let Some(rest_lower_files) = &options.rest_lower_files {
-                let lower_models = match load_rest_lower_models(program, rest_lower_files) {
-                    Ok(models) => models,
-                    Err(code) => return code,
-                };
-                model.write_kenlm_rest_probing_binary_with_lower_options(
-                    output,
-                    &lower_models,
-                    options.probing_multiplier,
-                    options.include_vocab,
-                )
-            } else {
-                model.write_kenlm_rest_probing_binary_with_options(
-                    output,
-                    options.probing_multiplier,
-                    options.include_vocab,
-                )
-            }
-        }
-        BuildBinaryKind::Trie => match (options.prob_bits, options.pointer_bits) {
-            (Some(prob_bits), Some(pointer_bits)) => model
-                .write_kenlm_quant_array_trie_binary_with_options(
-                    output,
-                    prob_bits,
-                    options.backoff_bits.unwrap_or(prob_bits),
-                    pointer_bits,
-                    options.include_vocab,
-                ),
-            (Some(prob_bits), None) => model.write_kenlm_quant_trie_binary_with_options(
-                output,
-                prob_bits,
-                options.backoff_bits.unwrap_or(prob_bits),
-                options.include_vocab,
-            ),
-            (None, Some(pointer_bits)) => model.write_kenlm_array_trie_binary_with_options(
-                output,
-                pointer_bits,
-                options.include_vocab,
-            ),
-            (None, None) => {
-                model.write_kenlm_trie_binary_with_options(output, options.include_vocab)
-            }
-        },
+    let write_result = if matches!(kind, BuildBinaryKind::Rust) {
+        model.write_rust_binary(output)
+    } else if let Some(rest_lower_files) = &options.rest_lower_files {
+        let lower_models = match load_rest_lower_models(program, rest_lower_files) {
+            Ok(models) => models,
+            Err(code) => return code,
+        };
+        model.write_kenlm_rest_probing_binary_with_lower_options(
+            output,
+            &lower_models,
+            options.probing_multiplier,
+            options.include_vocab,
+        )
+    } else {
+        model.write_kenlm_rest_probing_binary_with_options(
+            output,
+            options.probing_multiplier,
+            options.include_vocab,
+        )
     };
     if let Err(err) = write_result {
         eprintln!("{program}: failed to write {output}: {err}");
@@ -393,6 +382,25 @@ fn build_binary_write(
     }
     log::info!("finished build_binary: output={output}");
     0
+}
+
+/// Whether the input is to blame for a failed conversion.
+fn is_input_error(error: &KenlmError, input: &str) -> bool {
+    match error {
+        KenlmError::InvalidArpa { .. }
+        | KenlmError::EmptyModel
+        | KenlmError::UnsupportedCompressedArpa { .. }
+        | KenlmError::InvalidRustBinary => true,
+        KenlmError::InvalidBinaryHeader => !matches!(read_binary_metadata(input), Ok(None)),
+        KenlmError::Io(error) => {
+            matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) || fs::read_dir(input).is_ok()
+                || fs::File::open(input).is_err()
+        }
+        _ => false,
+    }
 }
 
 fn inspect_build_binary_input(program: &str, path: &str) -> i32 {

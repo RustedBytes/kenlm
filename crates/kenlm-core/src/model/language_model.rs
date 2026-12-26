@@ -44,7 +44,7 @@ impl Model {
             .map(|(ids, entry)| NGramEntry {
                 words: self.ngrams.words_of(ids).cloned().collect(),
                 log_prob: entry.prob,
-                backoff: entry.backoff,
+                backoff: entry.backoff(),
             })
             .collect::<Vec<_>>();
         entries.sort_by(|left, right| {
