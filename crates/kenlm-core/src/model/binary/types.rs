@@ -1,4 +1,7 @@
+use std::ops::Range;
+
 use crate::model::binary::bytes::ModelBytes;
+use crate::model::binary::layout::advance;
 use crate::model::error::{KenlmError, Result};
 
 /// Data structure of a KenLM binary file.
@@ -173,17 +176,116 @@ pub struct ProbingLongestEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct ProbingBinary {
     pub(crate) bytes: ModelBytes,
-    pub(crate) layout: ProbingBinaryLayout,
+    pub(crate) unigrams: Range<usize>,
+    pub(crate) middle: Vec<HashedTable>,
+    pub(crate) longest: Option<HashedTable>,
+    /// Whether all orders but the longest have rest costs.
     pub(crate) rest: bool,
+}
+
+/// A hash table with linear probing inside a model file.
+#[derive(Clone, Debug)]
+pub(crate) struct HashedTable {
+    pub(crate) range: Range<usize>,
+    pub(crate) buckets: Buckets,
+}
+
+impl HashedTable {
+    pub(crate) fn new((offset, size): (usize, usize), entry_size: usize) -> Result<Self> {
+        Ok(Self {
+            range: offset..advance(offset, size)?,
+            buckets: Buckets::new(size, entry_size)?,
+        })
+    }
+}
+
+/// Maps keys to buckets like `key % count`, without a slow division.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Buckets {
+    count: u64,
+    /// `2^64 / count`, rounded down.
+    inverse: u64,
+}
+
+impl Buckets {
+    pub(crate) fn new(table_size: usize, entry_size: usize) -> Result<Self> {
+        let count = (table_size / entry_size) as u64;
+        if count == 0 || !table_size.is_multiple_of(entry_size) {
+            return Err(KenlmError::InvalidBinaryHeader);
+        }
+        Ok(Self {
+            count,
+            inverse: u64::MAX / count,
+        })
+    }
+
+    fn index(self, key: u64) -> usize {
+        // At most two less than the exact quotient.
+        let quotient = ((u128::from(key) * u128::from(self.inverse)) >> 64) as u64;
+        let mut index = key - quotient * self.count;
+        while index >= self.count {
+            index -= self.count;
+        }
+        index as usize
+    }
+
+    /// Finds the entry of a key, which its first 8 bytes hold. Keys are not 0.
+    pub(crate) fn find<const SIZE: usize>(self, table: &[u8], key: u64) -> Option<&[u8; SIZE]> {
+        let (entries, _) = table.as_chunks::<SIZE>();
+        let mut bucket = self.index(key);
+        for _ in 0..self.count {
+            let entry = entries.get(bucket)?;
+            let found = u64::from_le_bytes(*entry.first_chunk()?);
+            if found == key {
+                return (key != 0).then_some(entry);
+            }
+            if found == 0 {
+                return None;
+            }
+            bucket += 1;
+            if bucket == entries.len() {
+                bucket = 0;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct TrieBinary {
     pub(crate) bytes: ModelBytes,
-    pub(crate) layout: TrieBinaryLayout,
-    pub(crate) counts: Vec<u64>,
-    pub(crate) quant: Option<TrieQuantConfig>,
-    pub(crate) array_bits: Option<u8>,
+    /// Offset of the unigrams.
+    pub(crate) unigrams: usize,
+    /// The highest word id.
+    pub(crate) max_word: u32,
+    pub(crate) middle: Vec<TrieTable>,
+    pub(crate) longest: Option<TrieTable>,
+}
+
+/// The records of one order in a trie. Each has a word, its values and, except
+/// in the longest order, the index of its first child.
+#[derive(Clone, Debug)]
+pub(crate) struct TrieTable {
+    /// High bits of the child indexes in array-compressed tries.
+    pub(crate) pointers: Option<Range<usize>>,
+    pub(crate) records: Range<usize>,
+    pub(crate) word_bits: usize,
+    pub(crate) values: TrieValues,
+    pub(crate) next_bits: usize,
+    pub(crate) record_bits: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TrieValues {
+    /// 31 bits of the probability and, except in the longest order, the backoff.
+    Plain,
+    /// Indexes into tables at these offsets.
+    Quantized {
+        prob_bits: usize,
+        probs: usize,
+        backoff_bits: usize,
+        backoffs: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,22 +294,36 @@ pub(crate) struct TrieQuantConfig {
     pub(crate) backoff_bits: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ProbingScoredEntry {
-    pub(crate) key: u64,
-    pub(crate) value: ProbingWeights,
-    pub(crate) independent_left: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ProbingWeights {
-    pub(crate) prob: f32,
-    pub(crate) backoff: f32,
-    pub(crate) rest: f32,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TrieNodeRange {
     pub(crate) begin: u64,
     pub(crate) end: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Buckets;
+
+    #[test]
+    fn buckets_match_the_remainder() {
+        for count in [1, 2, 3, 7, 176_594, 1 << 20, 3_184_249, 4_294_967_311_usize] {
+            let buckets = Buckets::new(count, 1).unwrap();
+            let count = count as u64;
+            let mut key = 1_u64;
+            for step in 0..2000 {
+                key = key.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(step);
+                for key in [
+                    key,
+                    u64::MAX - step,
+                    step,
+                    key - key % count,
+                    u64::MAX / count * count,
+                ] {
+                    assert_eq!(buckets.index(key) as u64, key % count, "{key} % {count}");
+                }
+            }
+        }
+        assert!(Buckets::new(0, 12).is_err());
+        assert!(Buckets::new(13, 12).is_err());
+    }
 }

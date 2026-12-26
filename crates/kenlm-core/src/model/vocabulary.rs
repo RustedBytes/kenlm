@@ -1,9 +1,11 @@
 use std::ops::Range;
 
 use crate::model::binary::bytes::ModelBytes;
-use crate::model::binary::probing_read::probing_vocab_lookup;
+use crate::model::binary::shared::{PROBING_VOCAB_ENTRY_SIZE, read_u32};
 use crate::model::binary::trie_score::sorted_vocab_lookup;
+use crate::model::binary::types::Buckets;
 use crate::model::entry::FastHashMap;
+use crate::model::io_util::murmur_hash64a;
 
 pub(crate) const UNK: &str = "<unk>";
 
@@ -28,7 +30,7 @@ enum Words {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BinaryVocabulary {
-    Probing,
+    Probing(Buckets),
     Sorted,
 }
 
@@ -50,10 +52,14 @@ impl Vocabulary {
             } => {
                 let table = bytes.get(range.clone())?;
                 let index = match kind {
-                    BinaryVocabulary::Probing => probing_vocab_lookup(table, word),
-                    BinaryVocabulary::Sorted => sorted_vocab_lookup(table, word),
+                    BinaryVocabulary::Probing(buckets) => {
+                        let key = murmur_hash64a(word.as_bytes(), 0);
+                        let entry = buckets.find::<PROBING_VOCAB_ENTRY_SIZE>(table, key)?;
+                        read_u32(entry, 8)
+                    }
+                    BinaryVocabulary::Sorted => sorted_vocab_lookup(table, word).ok(),
                 };
-                index.ok().filter(|index| *index != 0)
+                index.filter(|index| *index != 0)
             }
         }
     }

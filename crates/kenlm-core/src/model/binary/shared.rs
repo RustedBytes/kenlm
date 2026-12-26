@@ -3,9 +3,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use crate::model::binary::layout::{advance, table_size};
-use crate::model::binary::types::{
-    ModelType, ProbingLongestEntry, ProbingMiddleEntry, ProbingScoredEntry,
-};
+use crate::model::binary::types::{ModelType, ProbingLongestEntry, ProbingMiddleEntry};
 use crate::model::error::{KenlmError, Result};
 #[cfg(feature = "bzip2")]
 use bzip2::read::BzDecoder;
@@ -222,12 +220,6 @@ impl ProbingKeyed for ProbingMiddleEntry {
 }
 
 impl ProbingKeyed for ProbingLongestEntry {
-    fn key(&self) -> u64 {
-        self.key
-    }
-}
-
-impl ProbingKeyed for ProbingScoredEntry {
     fn key(&self) -> u64 {
         self.key
     }

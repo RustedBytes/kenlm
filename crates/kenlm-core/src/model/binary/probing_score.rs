@@ -1,56 +1,63 @@
 use crate::model::binary::probing_read::{
-    probing_combine_word_hash, probing_longest_table_lookup, probing_middle_table_lookup_weights,
-    probing_unigram_scored,
+    decode_stored_prob_bits, probing_combine_word_hash, probing_independent_left,
 };
-use crate::model::binary::types::{ProbingBinary, ProbingWeights};
+use crate::model::binary::shared::{
+    PROBING_LONGEST_ENTRY_SIZE, PROBING_MIDDLE_ENTRY_SIZE, PROBING_PROB_BACKOFF_SIZE,
+    PROBING_REST_WEIGHTS_SIZE, REST_PROBING_MIDDLE_ENTRY_SIZE, read_f32, read_u32,
+};
+use crate::model::binary::types::{HashedTable, ProbingBinary};
 use crate::model::error::{KenlmError, Result};
 
-pub(crate) fn probing_search_bytes(
-    probing: &ProbingBinary,
-    offset: usize,
-    size: usize,
-) -> Result<&[u8]> {
-    probing
-        .bytes
-        .get(offset..offset + size)
-        .ok_or(KenlmError::InvalidBinaryHeader)
+struct Weights {
+    prob: f32,
+    backoff: f32,
+    independent_left: bool,
 }
 
-fn probing_unigram_from_binary(
-    probing: &ProbingBinary,
-    word: u32,
-) -> Result<(ProbingWeights, bool)> {
-    probing_unigram_scored(
-        probing_search_bytes(
-            probing,
-            probing.layout.unigram_offset,
-            probing.layout.unigram_size,
-        )?,
-        word,
-        probing.rest,
-    )
+impl Weights {
+    /// Rest costs may follow, but scoring does not need them.
+    fn read(bytes: &[u8], offset: usize) -> Option<Self> {
+        let prob = read_u32(bytes, offset)?;
+        Some(Self {
+            prob: decode_stored_prob_bits(prob),
+            backoff: read_f32(bytes, offset + 4)?,
+            independent_left: probing_independent_left(prob),
+        })
+    }
 }
 
-fn probing_middle_from_binary(
-    probing: &ProbingBinary,
-    order: usize,
-    key: u64,
-) -> Result<Option<(ProbingWeights, bool)>> {
-    let Some((offset, size)) = probing.layout.middle_table_offsets.get(order - 2).copied() else {
-        return Ok(None);
+fn unigram(probing: &ProbingBinary, word: u32) -> Option<Weights> {
+    let size = if probing.rest {
+        PROBING_REST_WEIGHTS_SIZE
+    } else {
+        PROBING_PROB_BACKOFF_SIZE
     };
-    probing_middle_table_lookup_weights(
-        probing_search_bytes(probing, offset, size)?,
-        key,
-        probing.rest,
-    )
+    let table = probing.bytes.get(probing.unigrams.clone())?;
+    Weights::read(table, word as usize * size)
 }
 
-fn probing_longest_from_binary(probing: &ProbingBinary, key: u64) -> Result<Option<f32>> {
-    let Some((offset, size)) = probing.layout.longest_table_offset else {
-        return Ok(None);
-    };
-    probing_longest_table_lookup(probing_search_bytes(probing, offset, size)?, key)
+fn middle(probing: &ProbingBinary, table: &HashedTable, key: u64) -> Option<Weights> {
+    let bytes = probing.bytes.get(table.range.clone())?;
+    if probing.rest {
+        let entry = table
+            .buckets
+            .find::<REST_PROBING_MIDDLE_ENTRY_SIZE>(bytes, key)?;
+        Weights::read(entry, 8)
+    } else {
+        let entry = table
+            .buckets
+            .find::<PROBING_MIDDLE_ENTRY_SIZE>(bytes, key)?;
+        Weights::read(entry, 8)
+    }
+}
+
+fn longest(probing: &ProbingBinary, key: u64) -> Option<f32> {
+    let table = probing.longest.as_ref()?;
+    let bytes = probing.bytes.get(table.range.clone())?;
+    let entry = table
+        .buckets
+        .find::<PROBING_LONGEST_ENTRY_SIZE>(bytes, key)?;
+    read_u32(entry, 8).map(decode_stored_prob_bits)
 }
 
 /// Scores `word` without the backoff of its context.
@@ -60,41 +67,36 @@ fn probing_longest_from_binary(probing: &ProbingBinary, key: u64) -> Result<Opti
 pub(crate) fn probing_score_except_backoff(
     probing: &ProbingBinary,
     order: usize,
-    context_rbegin: &[u32],
+    context_rbegin: impl Iterator<Item = u32>,
     word: u32,
     backoffs: &mut Vec<f32>,
 ) -> Result<(f32, usize)> {
-    let (unigram, mut independent_left) = probing_unigram_from_binary(probing, word)?;
+    let mut weights = unigram(probing, word).ok_or(KenlmError::InvalidBinaryHeader)?;
     backoffs.clear();
-    backoffs.push(unigram.backoff);
-    let mut prob = unigram.prob;
-    let mut matched = 1usize;
-    let mut node = u64::from(word);
+    backoffs.push(weights.backoff);
+    let mut key = u64::from(word);
 
-    for (idx, context_word) in context_rbegin.iter().enumerate() {
-        if independent_left {
+    for (context_word, candidate_order) in context_rbegin.zip(2..) {
+        if weights.independent_left {
             break;
         }
-        let candidate_order = idx + 2;
-        let key = probing_combine_word_hash(node, *context_word);
+        key = probing_combine_word_hash(key, context_word);
         if candidate_order == order {
-            if let Some(longest_prob) = probing_longest_from_binary(probing, key)? {
-                prob = longest_prob;
-                matched = candidate_order;
+            if let Some(prob) = longest(probing, key) {
+                return Ok((prob, order));
             }
             break;
         }
-        let Some((middle, next_independent_left)) =
-            probing_middle_from_binary(probing, candidate_order, key)?
-        else {
+        let found = probing
+            .middle
+            .get(candidate_order - 2)
+            .and_then(|table| middle(probing, table, key));
+        let Some(found) = found else {
             break;
         };
-        prob = middle.prob;
-        backoffs.push(middle.backoff);
-        matched = candidate_order;
-        independent_left = next_independent_left;
-        node = key;
+        weights = found;
+        backoffs.push(weights.backoff);
     }
 
-    Ok((prob, matched))
+    Ok((weights.prob, backoffs.len()))
 }

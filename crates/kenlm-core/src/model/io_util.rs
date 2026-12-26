@@ -34,23 +34,33 @@ pub fn murmur_hash64a(data: &[u8], seed: u64) -> u64 {
 ///
 /// Panics if the bits are not inside `data` or `bit_width` exceeds 64.
 pub fn bitpack_get(data: &[u8], bit_offset: usize, bit_width: usize) -> u64 {
-    assert!(bit_width <= 64);
-    if bit_width == 0 {
-        return 0;
+    match bitpack_try_get(data, bit_offset, bit_width) {
+        Some(value) => value,
+        None => panic!("{bit_width} bits at {bit_offset} are outside the data"),
     }
-    let tail = &data[bit_offset / 8..];
+}
+
+/// Like [`bitpack_get`], but returns `None` instead of panicking.
+pub(crate) fn bitpack_try_get(data: &[u8], bit_offset: usize, bit_width: usize) -> Option<u64> {
+    if bit_width == 0 {
+        return Some(0);
+    }
+    let tail = data.get(bit_offset / 8..)?;
     let shift = bit_offset % 8;
-    assert!((shift + bit_width).div_ceil(8) <= tail.len());
+    if bit_width <= 57
+        && let Some(bytes) = tail.first_chunk()
+    {
+        return Some((u64::from_le_bytes(*bytes) >> shift) & (u64::MAX >> (64 - bit_width)));
+    }
+    if bit_width > 64 || (shift + bit_width).div_ceil(8) > tail.len() {
+        return None;
+    }
     // At most 9 bytes are involved.
-    let window = match tail.first_chunk::<16>() {
-        Some(bytes) => u128::from_le_bytes(*bytes),
-        None => {
-            let mut bytes = [0_u8; 16];
-            bytes[..tail.len()].copy_from_slice(tail);
-            u128::from_le_bytes(bytes)
-        }
-    };
-    ((window >> shift) as u64) & (u64::MAX >> (64 - bit_width))
+    let length = tail.len().min(16);
+    let mut bytes = [0_u8; 16];
+    bytes[..length].copy_from_slice(&tail[..length]);
+    let window = u128::from_le_bytes(bytes);
+    Some(((window >> shift) as u64) & (u64::MAX >> (64 - bit_width)))
 }
 
 /// Writes the lowest `bit_width` bits of `value` at any bit position.

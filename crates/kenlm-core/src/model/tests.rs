@@ -9,10 +9,9 @@ use crate::model::binary::metadata::{
 };
 use crate::model::binary::probing_read::{
     decode_stored_prob_bits, probing_combine_word_hash, probing_independent_left,
-    probing_longest_table_lookup, probing_middle_table_lookup, probing_middle_table_lookup_weights,
-    probing_unigram, probing_unigram_scored, probing_vocab_bucket_count, probing_vocab_header,
-    probing_vocab_lookup, probing_vocab_lookup_bytes, probing_vocab_table_entry,
-    probing_vocab_table_lookup,
+    probing_longest_table_lookup, probing_middle_table_lookup, probing_unigram,
+    probing_vocab_bucket_count, probing_vocab_header, probing_vocab_lookup,
+    probing_vocab_lookup_bytes, probing_vocab_table_entry, probing_vocab_table_lookup,
 };
 use crate::model::binary::probing_write::probing_key;
 use crate::model::binary::shared::{
@@ -24,7 +23,6 @@ use crate::model::binary::shared::{
 };
 use crate::model::binary::types::{
     BinaryMetadata, ModelType, ProbingProbBackoff, ProbingVocabEntry, ProbingVocabHeader,
-    ProbingWeights,
 };
 use crate::model::config::{Config, LoadMethod};
 use crate::model::error::KenlmError;
@@ -517,46 +515,6 @@ fn probing_unigram_reads_prob_backoff_pairs_by_word_index() {
 }
 
 #[test]
-fn rest_probing_readers_skip_rest_costs_for_scoring() {
-    let mut unigrams = vec![0_u8; 2 * PROBING_REST_WEIGHTS_SIZE];
-    let offset = PROBING_REST_WEIGHTS_SIZE;
-    unigrams[offset..offset + 4].copy_from_slice(&1.25_f32.to_bits().to_le_bytes());
-    unigrams[offset + 4..offset + 8].copy_from_slice(&(-0.5_f32).to_le_bytes());
-    unigrams[offset + 8..offset + 12].copy_from_slice(&(-0.75_f32).to_le_bytes());
-
-    let (weights, independent_left) = probing_unigram_scored(&unigrams, 1, true).unwrap();
-    assert_eq!(
-        weights,
-        ProbingWeights {
-            prob: -1.25,
-            backoff: -0.5,
-            rest: -0.75,
-        }
-    );
-    assert!(!independent_left);
-
-    let mut middle = vec![0_u8; 5 * REST_PROBING_MIDDLE_ENTRY_SIZE];
-    let offset = 3 * REST_PROBING_MIDDLE_ENTRY_SIZE;
-    middle[offset..offset + 8].copy_from_slice(&13_u64.to_le_bytes());
-    middle[offset + 8..offset + 12].copy_from_slice(&2.5_f32.to_bits().to_le_bytes());
-    middle[offset + 12..offset + 16].copy_from_slice(&(-0.25_f32).to_le_bytes());
-    middle[offset + 16..offset + 20].copy_from_slice(&(-0.125_f32).to_le_bytes());
-
-    let (weights, independent_left) = probing_middle_table_lookup_weights(&middle, 13, true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        weights,
-        ProbingWeights {
-            prob: -2.5,
-            backoff: -0.25,
-            rest: -0.125,
-        }
-    );
-    assert!(!independent_left);
-}
-
-#[test]
 fn probing_middle_and_longest_tables_use_linear_probing() {
     let mut middle = vec![0_u8; 5 * PROBING_MIDDLE_ENTRY_SIZE];
     write_probing_middle_entry(&mut middle, 3, 3, -1.5, 0.25);
@@ -1018,19 +976,17 @@ ngram 2=1
 
     let key = probing_key(&["a", "b"].map(|word| high.vocabulary().index(word).unwrap()));
     let (middle_offset, middle_size) = layout.middle_table_offsets[0];
-    let (weights, independent_left) = probing_middle_table_lookup_weights(
-        &bytes[middle_offset..middle_offset + middle_size],
-        key,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    assert!(
-        (weights.rest - lower_bigram.score_ngram_words(&["a".to_owned(), "b".to_owned()])).abs()
-            < 0.000001
-    );
-    assert_eq!(weights.prob, -0.5);
-    assert!(independent_left);
+    let entry = bytes[middle_offset..middle_offset + middle_size]
+        .as_chunks::<REST_PROBING_MIDDLE_ENTRY_SIZE>()
+        .0
+        .iter()
+        .find(|entry| entry[..8] == key.to_le_bytes())
+        .unwrap();
+    let weight = |offset: usize| f32::from_le_bytes(entry[offset..offset + 4].try_into().unwrap());
+    let rest = lower_bigram.score_ngram_words(&["a".to_owned(), "b".to_owned()]);
+    assert!((weight(16) - rest).abs() < 0.000001);
+    assert_eq!(weight(8), -0.5);
+    assert!(probing_independent_left(weight(8).to_bits()));
 
     let _ = std::fs::remove_file(path);
 }

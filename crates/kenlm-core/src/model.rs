@@ -20,6 +20,7 @@ pub use entry::*;
 pub use error::*;
 pub use io_util::*;
 pub use language_model::*;
+pub use scoring::*;
 pub use state::*;
 pub use vocabulary::*;
 

@@ -8,8 +8,8 @@ mod model;
 mod text;
 
 pub use model::{
-    ArpaLoadComplain, Config, FullScore, KenlmError, LoadMethod, Model, NGramEntry, Result, State,
-    Vocabulary, write_arpa_entries,
+    ArpaLoadComplain, Config, FullScore, KenlmError, LoadMethod, Model, NGramEntry, Result, Scorer,
+    State, Vocabulary, write_arpa_entries,
 };
 pub use text::{is_token_separator, split_tokens};
 

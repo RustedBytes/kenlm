@@ -16,24 +16,28 @@ pub const fn is_token_separator(byte: u8) -> bool {
 
 /// Splits a sentence into tokens.
 pub fn split_tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| c.is_ascii() && is_token_separator(c as u8))
-        .filter(|token| !token.is_empty())
+    split_at_bytes(text, is_token_separator)
 }
 
 /// Characters that separate fields of an ARPA line.
 pub(crate) const ARPA_SEPARATORS: [char; 4] = [' ', '\t', '\r', '\n'];
 
 pub(crate) fn split_arpa_fields(line: &str) -> impl Iterator<Item = &str> {
-    // Looking at bytes instead of characters matters for the time to load.
-    let is_separator = |byte: u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
-    let mut rest = line;
+    split_at_bytes(line, |byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+/// Returns the non-empty parts between separators, which must be ASCII.
+///
+/// Looking at bytes instead of characters makes loading and scoring faster.
+fn split_at_bytes(text: &str, is_separator: impl Fn(u8) -> bool) -> impl Iterator<Item = &str> {
+    let mut rest = text;
     std::iter::from_fn(move || {
         let start = rest.bytes().position(|byte| !is_separator(byte))?;
-        let field = &rest[start..];
-        let end = field.bytes().position(is_separator).unwrap_or(field.len());
-        let (field, tail) = field.split_at(end);
+        let part = &rest[start..];
+        let end = part.bytes().position(&is_separator).unwrap_or(part.len());
+        let (part, tail) = part.split_at(end);
         rest = tail;
-        Some(field)
+        Some(part)
     })
 }
 

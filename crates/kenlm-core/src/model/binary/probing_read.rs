@@ -1,12 +1,11 @@
 use crate::model::binary::shared::{
     PROBING_LONGEST_ENTRY_SIZE, PROBING_MIDDLE_ENTRY_SIZE, PROBING_PROB_BACKOFF_SIZE,
-    PROBING_REST_WEIGHTS_SIZE, PROBING_VOCAB_ENTRY_SIZE, PROBING_VOCAB_HEADER_SIZE,
-    REST_PROBING_MIDDLE_ENTRY_SIZE, probing_table_lookup, probing_vocab_table_bucket_count,
-    read_f32, read_u32, read_u64,
+    PROBING_VOCAB_ENTRY_SIZE, PROBING_VOCAB_HEADER_SIZE, probing_table_lookup,
+    probing_vocab_table_bucket_count, read_f32, read_u32, read_u64,
 };
 use crate::model::binary::types::{
-    ProbingLongestEntry, ProbingMiddleEntry, ProbingProbBackoff, ProbingScoredEntry,
-    ProbingVocabEntry, ProbingVocabHeader, ProbingWeights,
+    ProbingLongestEntry, ProbingMiddleEntry, ProbingProbBackoff, ProbingVocabEntry,
+    ProbingVocabHeader,
 };
 use crate::model::error::{KenlmError, Result};
 use crate::model::io_util::murmur_hash64a;
@@ -177,62 +176,6 @@ pub fn probing_longest_table_lookup(table_bytes: &[u8], key: u64) -> Result<Opti
         },
     )
     .map(|entry| entry.map(|entry| entry.prob))
-}
-
-pub(crate) fn probing_middle_table_lookup_weights(
-    table_bytes: &[u8],
-    key: u64,
-    rest: bool,
-) -> Result<Option<(ProbingWeights, bool)>> {
-    let entry_size = if rest {
-        REST_PROBING_MIDDLE_ENTRY_SIZE
-    } else {
-        PROBING_MIDDLE_ENTRY_SIZE
-    };
-    probing_table_lookup(table_bytes, entry_size, key, |bytes, offset| {
-        let stored_prob = read_u32(bytes, offset + 8).ok_or(KenlmError::InvalidBinaryHeader)?;
-        Ok(ProbingScoredEntry {
-            key: read_u64(bytes, offset).ok_or(KenlmError::InvalidBinaryHeader)?,
-            value: ProbingWeights {
-                prob: decode_stored_prob_bits(stored_prob),
-                backoff: read_f32(bytes, offset + 12).ok_or(KenlmError::InvalidBinaryHeader)?,
-                rest: if rest {
-                    read_f32(bytes, offset + 16).ok_or(KenlmError::InvalidBinaryHeader)?
-                } else {
-                    decode_stored_prob_bits(stored_prob)
-                },
-            },
-            independent_left: probing_independent_left(stored_prob),
-        })
-    })
-    .map(|entry| entry.map(|entry| (entry.value, entry.independent_left)))
-}
-
-pub(crate) fn probing_unigram_scored(
-    search_bytes: &[u8],
-    word: u32,
-    rest: bool,
-) -> Result<(ProbingWeights, bool)> {
-    let offset = word as usize
-        * if rest {
-            PROBING_REST_WEIGHTS_SIZE
-        } else {
-            PROBING_PROB_BACKOFF_SIZE
-        };
-    let stored_prob = read_u32(search_bytes, offset).ok_or(KenlmError::InvalidBinaryHeader)?;
-    let prob = decode_stored_prob_bits(stored_prob);
-    Ok((
-        ProbingWeights {
-            prob,
-            backoff: read_f32(search_bytes, offset + 4).ok_or(KenlmError::InvalidBinaryHeader)?,
-            rest: if rest {
-                read_f32(search_bytes, offset + 8).ok_or(KenlmError::InvalidBinaryHeader)?
-            } else {
-                prob
-            },
-        },
-        probing_independent_left(stored_prob),
-    ))
 }
 
 /// Extends the key of an n-gram by the word before it. The key of a unigram is

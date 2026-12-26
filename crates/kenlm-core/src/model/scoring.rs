@@ -8,14 +8,57 @@ use crate::model::vocabulary::UNK;
 use crate::text::split_tokens;
 
 /// Word ids of the current context, most recent word last.
+#[derive(Clone, Debug)]
 struct Context {
     ids: Vec<u32>,
     /// Backoffs of the n-grams that end the context, by order. Only binary
     /// models use them; they are found while scoring the previous word.
     backoffs: Vec<f32>,
     next_backoffs: Vec<f32>,
-    /// Reused for lookups that need the words in another arrangement.
+    /// Reused for lookups that need the context and the word together.
     scratch: Vec<u32>,
+}
+
+/// Scores many sentences faster than the methods of [`Model`], because it keeps
+/// its buffers.
+///
+/// Create one per thread with [`Model::scorer`].
+///
+/// ```
+/// # let arpa = "\\data\\\nngram 1=4\n\n\\1-grams:\n-1\t<unk>\n-1\t<s>\n-1\t</s>\n-1\thello\n\n\\end\\\n";
+/// # let model = kenlm_core::Model::from_arpa_reader(arpa.as_bytes())?;
+/// let mut scorer = model.scorer();
+/// for sentence in ["hello", "hello hello"] {
+///     let scores = scorer.full_scores(sentence, true, true);
+///     assert_eq!(scores, model.full_scores(sentence, true, true));
+/// }
+/// # Ok::<_, kenlm_core::KenlmError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Scorer<'a> {
+    model: &'a Model,
+    context: Context,
+    /// Id and backoffs of `<s>`.
+    begin: (u32, Vec<f32>),
+    scores: Vec<FullScore>,
+}
+
+impl Scorer<'_> {
+    /// Scores every word of a sentence like [`Model::full_scores`].
+    pub fn full_scores(&mut self, sentence: &str, bos: bool, eos: bool) -> &[FullScore] {
+        let context = &mut self.context;
+        context.ids.clear();
+        context.backoffs.clear();
+        if bos && self.model.order > 1 {
+            context.ids.push(self.begin.0);
+            context.backoffs.extend_from_slice(&self.begin.1);
+        }
+        self.scores.clear();
+        let scores = &mut self.scores;
+        self.model
+            .score_words(context, sentence, eos, |score| scores.push(score));
+        scores
+    }
 }
 
 impl Model {
@@ -101,6 +144,18 @@ impl Model {
         scores
     }
 
+    /// Creates a [`Scorer`] for many sentences.
+    pub fn scorer(&self) -> Scorer<'_> {
+        let context = self.context(&["<s>"]);
+        let id = context.ids.last().copied().unwrap_or(0);
+        Scorer {
+            model: self,
+            begin: (id, context.backoffs.clone()),
+            context,
+            scores: Vec::new(),
+        }
+    }
+
     /// Returns the perplexity of a sentence, including its end and unknown words.
     pub fn perplexity(&self, sentence: &str) -> f64 {
         let mut words = 0_usize;
@@ -117,11 +172,21 @@ impl Model {
         sentence: &str,
         bos: bool,
         eos: bool,
-        mut callback: impl FnMut(FullScore),
+        callback: impl FnMut(FullScore),
     ) {
         let mut context = self.context(if bos { &["<s>"] } else { &[] });
+        self.score_words(&mut context, sentence, eos, callback);
+    }
+
+    fn score_words(
+        &self,
+        context: &mut Context,
+        sentence: &str,
+        eos: bool,
+        mut callback: impl FnMut(FullScore),
+    ) {
         for word in split_tokens(sentence).chain(eos.then_some("</s>")) {
-            let (score, id) = self.score_token(&mut context, word);
+            let (score, id) = self.score_token(context, word);
             context.ids.push(id.unwrap_or(0));
             // Trim rarely instead of shifting the ids for every word.
             let keep = self.order.saturating_sub(1);
@@ -179,16 +244,15 @@ impl Model {
     fn score_ids(&self, context: &mut Context, word: u32) -> (f32, usize) {
         let keep = self.order.saturating_sub(1).min(context.ids.len());
         let recent = &context.ids[context.ids.len() - keep..];
-        let scratch = &mut context.scratch;
+        let recent_first = recent.iter().rev().copied();
         let next = &mut context.next_backoffs;
-        scratch.clear();
         let result = if let Some(probing) = &self.probing {
-            scratch.extend(recent.iter().rev());
-            probing_score_except_backoff(probing, self.order, scratch, word, next)
+            probing_score_except_backoff(probing, self.order, recent_first, word, next)
         } else if let Some(trie) = &self.trie {
-            scratch.extend(recent.iter().rev());
-            trie_score_except_backoff(trie, self.order, scratch, word, next)
+            trie_score_except_backoff(trie, self.order, recent_first, word, next)
         } else {
+            let scratch = &mut context.scratch;
+            scratch.clear();
             scratch.extend_from_slice(recent);
             scratch.push(word);
             return self.score_entries(scratch);
