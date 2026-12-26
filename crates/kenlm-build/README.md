@@ -34,4 +34,4 @@ the sort buffers in memory. The other methods hold all counts in memory.
 
 ## License
 
-MIT
+LGPL-2.1-or-later, like KenLM itself.

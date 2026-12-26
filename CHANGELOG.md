@@ -5,6 +5,8 @@ All crates of the workspace share one version and follow
 
 ## [Unreleased]
 
+- The license is LGPL-2.1-or-later, like that of KenLM. Versions 0.1.0 and 0.1.1
+  were released under MIT.
 - `lmplz` is two to three times faster on computers with several processors. It
   sorts, estimates and writes n-grams with all of them. `--threads` limits them.
 - `--help` of all command-line tools describes every option and goes to stdout.

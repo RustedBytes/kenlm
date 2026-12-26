@@ -119,4 +119,4 @@ hashes and cannot be converted, so keep the ARPA file.
 
 ## License
 
-MIT
+LGPL-2.1-or-later, like KenLM itself.

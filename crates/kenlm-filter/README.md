@@ -20,4 +20,4 @@ fn main() -> kenlm_core::Result<()> {
 
 ## License
 
-MIT
+LGPL-2.1-or-later, like KenLM itself.

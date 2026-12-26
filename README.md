@@ -168,4 +168,8 @@ delimiter completes a word; tune `lm_weight`, `word_insertion_score`, and
 
 ## License
 
-[MIT](LICENSE)
+Copyright (c) 2026 Yehor Smoliakov
+
+This is a Rust port of KenLM by Kenneth Heafield and others, and has the same
+license: the GNU Lesser General Public License, version 2.1 or (at your option)
+any later version. See [LICENSE](LICENSE). It comes without any warranty.

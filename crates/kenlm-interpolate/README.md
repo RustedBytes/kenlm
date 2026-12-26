@@ -26,4 +26,4 @@ C++ KenLM is log-linear, so its models differ.
 
 ## License
 
-MIT
+LGPL-2.1-or-later, like KenLM itself.

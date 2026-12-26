@@ -19,4 +19,4 @@ default feature `compression` enables all of them.
 
 ## License
 
-MIT
+LGPL-2.1-or-later, like KenLM itself.
