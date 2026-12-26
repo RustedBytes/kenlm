@@ -19,8 +19,7 @@ println!("{}", model.score_sentence("this is a sentence .", true, true));
 | [kenlm-interpolate](crates/kenlm-interpolate) | Combine models |
 | [kenlm-cli](crates/kenlm-cli) | Command-line tools |
 
-See [CHANGELOG.md](CHANGELOG.md) for changes and [RELEASING.md](RELEASING.md) for
-how to publish.
+See [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Building
 
