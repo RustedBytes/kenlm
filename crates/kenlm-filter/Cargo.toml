@@ -1,0 +1,19 @@
+[package]
+name = "kenlm-filter"
+description = "Filter ARPA models, n-gram counts and phrase tables by vocabulary"
+keywords = ["kenlm", "language-model", "ngram", "arpa", "nlp"]
+categories = ["text-processing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kenlm-filter"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+kenlm-core.workspace = true
+log.workspace = true

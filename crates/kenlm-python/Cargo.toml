@@ -1,0 +1,24 @@
+[package]
+name = "kenlm-python"
+description = "Python bindings for KenLM language models"
+keywords = ["kenlm", "language-model", "ngram", "python", "nlp"]
+categories = ["api-bindings", "text-processing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "kenlm"
+crate-type = ["cdylib"]
+# The docs would overwrite those of the kenlm crate.
+doc = false
+
+[dependencies]
+kenlm-core = { workspace = true, features = ["default"] }
+pyo3.workspace = true

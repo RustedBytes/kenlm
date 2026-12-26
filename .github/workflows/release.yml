@@ -1,0 +1,271 @@
+name: Release
+
+# Builds Python wheels, command-line tools and Android libraries. A `v*` tag also publishes them as
+# a GitHub release; a manual run only keeps them as workflow artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compare the tag with Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "kenlm-python") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+  wheels:
+    name: Wheel (${{ matrix.name }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-universal2, os: macos-latest, target: universal2-apple-darwin }
+          - { name: windows-x64, os: windows-latest, target: x64 }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The extension uses the stable ABI of Python 3.10, so one wheel per
+      # platform serves that version and all later ones.
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: 2_28
+          args: --release --locked --out dist
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+
+      - name: Test on Python 3.10
+        shell: bash
+        run: &test-wheel |
+          python -m pip install --quiet pytest
+          python -m pip install --no-index --force-reinstall --find-links dist kenlm
+          python -m pytest crates/kenlm-python/tests
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Test on Python 3.14
+        shell: bash
+        run: *test-wheel
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  tools:
+    name: Tools (${{ matrix.name }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    # Old enough for the binaries to run on any Linux with glibc 2.28.
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, container: "quay.io/pypa/manylinux_2_28_x86_64" }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, container: "quay.io/pypa/manylinux_2_28_aarch64" }
+          - { name: macos-universal2, os: macos-latest }
+          - { name: windows-x64, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install rustup
+        if: matrix.container
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build tools
+        run: |
+          mkdir -p dist/bin
+          if [ "$RUNNER_OS" = macOS ]; then
+            targets=(aarch64-apple-darwin x86_64-apple-darwin)
+            rustup target add "${targets[@]}"
+            for target in "${targets[@]}"; do
+              cargo build --release --locked -p kenlm-cli --bins --target "$target"
+            done
+          else
+            cargo build --release --locked -p kenlm-cli --bins
+          fi
+          for source in crates/kenlm-cli/src/bin/*.rs; do
+            tool=$(basename "$source" .rs)
+            case $RUNNER_OS in
+              macOS) lipo -create target/{aarch64,x86_64}-apple-darwin/release/"$tool" -output "dist/bin/$tool" ;;
+              Windows) cp "target/release/$tool.exe" dist/bin/ ;;
+              *) cp "target/release/$tool" dist/bin/ ;;
+            esac
+          done
+
+      - name: Test tools
+        run: |
+          printf 'a small corpus\na small test\n' > corpus.txt
+          dist/bin/lmplz -o 2 --discount_fallback -T ./sort -S 50M < corpus.txt > model.arpa
+          for type in probing trie; do
+            dist/bin/build_binary $type model.arpa model.bin
+            echo 'a small test' | dist/bin/query model.bin | tee scores.txt
+            grep -q 'tokens=4 .*oov=0' scores.txt
+          done
+
+      - name: Package
+        run: |
+          package="kenlm-tools-${GITHUB_REF_NAME//\//-}-$PLATFORM"
+          mv dist/bin "$package"
+          cp LICENSE "$package/"
+          cp crates/kenlm-cli/README.md "$package/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$package.zip" "$package"
+          else
+            tar -czf "$package.tar.gz" "$package"
+          fi
+
+      - name: Upload tools
+        uses: actions/upload-artifact@v7
+        with:
+          name: tools-${{ matrix.name }}
+          path: |
+            kenlm-tools-*.tar.gz
+            kenlm-tools-*.zip
+          if-no-files-found: error
+
+  android:
+    name: Android libraries
+    needs: version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Installs the toolchain of rust-toolchain.toml. Targets that are added to
+      # any other toolchain have no effect on the build.
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+
+      - name: Install Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build shared libraries
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+          # Android 15 devices may use 16 KiB pages.
+          RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86 \
+            -t x86_64 \
+            -o dist/jniLibs \
+            build --release --locked -p kenlm-mobile
+
+      - name: Check shared libraries
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            library=dist/jniLibs/$abi/libkenlm_mobile.so
+            readelf --wide --dyn-syms "$library" | grep -q Java_com_rustedbytes_kenlm_KenlmNative_load
+            readelf --wide --program-headers "$library" |
+              awk '$1 == "LOAD" { found = 1; if ($NF != "0x4000") exit 1 } END { if (!found) exit 1 }'
+          done
+
+      - name: Package
+        run: |
+          mkdir dist/include dist/kotlin
+          cp crates/kenlm-mobile/include/kenlm_mobile.h dist/include/
+          cp mobile/android/KenlmModel.kt dist/kotlin/
+          cp LICENSE dist/
+          cd dist
+          zip -r "../kenlm-android-${GITHUB_REF_NAME//\//-}.zip" .
+
+      - name: Upload Android libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: kenlm-android-*.zip
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: github.ref_type == 'tag'
+    needs: [wheels, tools, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          options=(--verify-tag --generate-notes --title "$GITHUB_REF_NAME")
+          # Tags like v1.0.0-rc.1 are pre-releases.
+          case $GITHUB_REF_NAME in *-*) options+=(--prerelease) ;; esac
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber -- *
+          else
+            gh release create "$GITHUB_REF_NAME" "${options[@]}" -- *
+          fi

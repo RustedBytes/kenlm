@@ -1,0 +1,36 @@
+[package]
+name = "kenlm-core"
+description = "Load, score and write KenLM n-gram language models"
+keywords = ["kenlm", "language-model", "ngram", "nlp", "arpa"]
+categories = ["text-processing", "science"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kenlm-core"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bzip2 = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+log.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true
+xz2 = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[features]
+default = ["compression"]
+compression = ["gzip", "bzip2", "xz", "zstd"]
+gzip = ["dep:flate2"]
+bzip2 = ["dep:bzip2"]
+xz = ["dep:xz2"]
+zstd = ["dep:zstd"]

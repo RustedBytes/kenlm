@@ -1,0 +1,20 @@
+[package]
+name = "kenlm-build"
+description = "Count n-grams and estimate smoothed KenLM language models"
+keywords = ["kenlm", "language-model", "ngram", "kneser-ney", "nlp"]
+categories = ["text-processing", "science"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kenlm-build"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+kenlm-core.workspace = true
+log.workspace = true
+rayon.workspace = true

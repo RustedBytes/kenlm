@@ -1,0 +1,31 @@
+[package]
+name = "kenlm-cli"
+description = "Command-line tools to build, query and convert KenLM language models"
+keywords = ["kenlm", "language-model", "ngram", "arpa", "nlp"]
+categories = ["command-line-utilities", "text-processing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kenlm-cli"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+env_logger.workspace = true
+kenlm-build.workspace = true
+kenlm-core = { workspace = true, features = ["default"] }
+kenlm-filter.workspace = true
+kenlm-interpolate.workspace = true
+log.workspace = true
+parquet.workspace = true
+piccolo.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true

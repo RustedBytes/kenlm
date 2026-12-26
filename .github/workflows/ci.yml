@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KENLM_CPP_COMMIT: 38cf695980384b4981b6db552cbd616d79a75855
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.101
+        with:
+          components: clippy,rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # The parity tests skip themselves without C++ build_binary. It needs
+      # neither Boost nor CMake.
+      - name: Build C++ KenLM build_binary
+        if: runner.os == 'Linux'
+        run: |
+          git init -q cpp-kenlm && cd cpp-kenlm
+          git fetch -q --depth 1 https://github.com/kpu/kenlm.git "$KENLM_CPP_COMMIT"
+          git checkout -q FETCH_HEAD
+          sources=$(ls lm/*.cc util/*.cc util/double-conversion/*.cc | grep -vE '(_test|_main|_benchmark[a-z_]*)\.cc$')
+          mkdir objects
+          echo "$sources" | xargs -P 4 -I{} sh -c \
+            'g++ -O2 -DNDEBUG -DKENLM_MAX_ORDER=6 -I. -c {} -o objects/$(echo {} | tr / _).o'
+          g++ -O2 -DNDEBUG -DKENLM_MAX_ORDER=6 -I. lm/build_binary_main.cc objects/*.o -o build_binary -lpthread
+          echo "KENLM_CPP_BUILD_BINARY=$PWD/build_binary" >> "$GITHUB_ENV"
+          echo "KENLM_REQUIRE_CPP=1" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Test the kenlm crate with all features
+        run: cargo test --locked -p kenlm --all-features
+
+      - name: Documentation
+        run: cargo doc --locked --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Test Python bindings
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest maturin
+          source .venv/bin/activate
+          maturin develop --locked
+          python -m pytest crates/kenlm-python/tests
+
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

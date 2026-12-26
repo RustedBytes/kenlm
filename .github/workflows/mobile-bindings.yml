@@ -1,0 +1,115 @@
+name: Mobile Bindings
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android:
+    name: Android bindings
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Installs the toolchain of rust-toolchain.toml. Targets that are added to
+      # any other toolchain have no effect on the build.
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: true
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Android shared libraries
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86 \
+            -t x86_64 \
+            -o dist/android/jniLibs \
+            build --release -p kenlm-mobile
+
+      - name: Package Android bindings
+        run: |
+          mkdir -p dist/android/include dist/android/kotlin
+          cp crates/kenlm-mobile/include/kenlm_mobile.h dist/android/include/
+          cp mobile/android/KenlmModel.kt dist/android/kotlin/
+          find dist/android -type f | sort
+
+      - name: Upload Android bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: kenlm-mobile-android
+          path: dist/android
+          if-no-files-found: error
+
+  ios:
+    name: iOS bindings
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Installs the toolchain of rust-toolchain.toml. Targets that are added to
+      # any other toolchain have no effect on the build.
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build iOS device library
+        run: cargo rustc --release -p kenlm-mobile --target aarch64-apple-ios --lib --crate-type staticlib
+
+      - name: Build iOS simulator libraries
+        run: |
+          cargo rustc --release -p kenlm-mobile --target aarch64-apple-ios-sim --lib --crate-type staticlib
+          cargo rustc --release -p kenlm-mobile --target x86_64-apple-ios --lib --crate-type staticlib
+
+      - name: Package iOS XCFramework
+        run: |
+          mkdir -p dist/ios/include dist/ios/Sources
+          cp crates/kenlm-mobile/include/kenlm_mobile.h dist/ios/include/
+          cp mobile/ios/KenLM.swift dist/ios/Sources/
+
+          lipo -create \
+            target/aarch64-apple-ios-sim/release/libkenlm_mobile.a \
+            target/x86_64-apple-ios/release/libkenlm_mobile.a \
+            -output dist/ios/libkenlm_mobile_simulator.a
+
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libkenlm_mobile.a \
+            -headers dist/ios/include \
+            -library dist/ios/libkenlm_mobile_simulator.a \
+            -headers dist/ios/include \
+            -output dist/ios/KenLMMobile.xcframework
+
+          find dist/ios -type f | sort
+
+      - name: Upload iOS bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: kenlm-mobile-ios
+          path: dist/ios
+          if-no-files-found: error

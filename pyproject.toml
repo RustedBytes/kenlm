@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "kenlm"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "Rust-backed KenLM language model package"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.2",
+]
+
+[tool.maturin]
+manifest-path = "crates/kenlm-python/Cargo.toml"
+module-name = "kenlm"
+bindings = "pyo3"

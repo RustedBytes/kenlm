@@ -1,0 +1,40 @@
+[package]
+name = "kenlm"
+description = "KenLM n-gram language models in pure Rust: load, score, estimate and convert"
+keywords = ["kenlm", "language-model", "ngram", "nlp", "speech"]
+categories = ["text-processing", "science"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kenlm"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+kenlm-build = { workspace = true, optional = true }
+kenlm-core.workspace = true
+kenlm-filter = { workspace = true, optional = true }
+kenlm-interpolate = { workspace = true, optional = true }
+
+[features]
+default = ["compression"]
+# Estimate models from text.
+build = ["dep:kenlm-build"]
+# Filter models by vocabulary.
+filter = ["dep:kenlm-filter"]
+# Combine models.
+interpolate = ["dep:kenlm-interpolate"]
+# Read compressed ARPA files.
+compression = ["kenlm-core/compression"]
+gzip = ["kenlm-core/gzip"]
+bzip2 = ["kenlm-core/bzip2"]
+xz = ["kenlm-core/xz"]
+zstd = ["kenlm-core/zstd"]

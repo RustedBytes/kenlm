@@ -1,0 +1,20 @@
+[package]
+name = "kenlm-interpolate"
+description = "Interpolate KenLM language models"
+keywords = ["kenlm", "language-model", "ngram", "interpolation", "nlp"]
+categories = ["text-processing", "science"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kenlm-interpolate"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+kenlm-core.workspace = true
+log.workspace = true
+thiserror.workspace = true

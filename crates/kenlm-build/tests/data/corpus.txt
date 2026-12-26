@@ -1,0 +1,13 @@
+a p
+a p
+a p
+b p
+b p
+b q
+b q
+c p
+a q
+a t
+b t
+a r
+b s

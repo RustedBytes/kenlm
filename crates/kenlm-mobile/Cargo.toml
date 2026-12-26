@@ -1,0 +1,24 @@
+[package]
+name = "kenlm-mobile"
+description = "C and JNI bindings for KenLM language models with a CTC decoder"
+keywords = ["kenlm", "language-model", "ctc", "speech", "ffi"]
+categories = ["api-bindings", "text-processing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "kenlm_mobile"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+kenlm-core.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
