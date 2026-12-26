@@ -17,12 +17,15 @@ const WORD: usize = size_of::<u32>();
 const MIN_READ_BYTES: usize = 16 * 1024;
 const MAX_READ_BYTES: usize = 1024 * 1024;
 const WRITE_BYTES: usize = 256 * 1024;
+/// Sorted records are read ahead by this many, which processors share.
+const BATCH_RECORDS: usize = 1 << 14;
 /// Runs merged at once. More runs are first merged into longer ones.
 pub(crate) const MERGE_FAN_IN: usize = 128;
 
-/// A record position together with its leading key words, which resolves most
-/// comparisons without touching the record itself.
-type SortKey = (u64, u32);
+/// The first three words of a key followed by the position of the record. This
+/// resolves most comparisons without touching the record itself.
+type SortKey = u128;
+const LEADING_WORDS: usize = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecordLayout {
@@ -91,14 +94,16 @@ impl Sorter {
             Some(spill) => spill,
             None => self.spill.insert(SpillWriter::create(&self.temp_prefix)?),
         };
-        let mut memory = MemoryRun {
+        let mut source = Source::Memory(MemoryRun {
             data: std::mem::take(&mut self.data),
             order,
             next: 0,
-        };
-        spill.write_run(self.layout, |record| memory.next(self.layout, record))?;
-        memory.data.clear();
-        self.data = memory.data;
+        });
+        spill.write_run(self.layout, &mut source)?;
+        if let Source::Memory(memory) = source {
+            self.data = memory.data;
+            self.data.clear();
+        }
         Ok(())
     }
 
@@ -129,65 +134,89 @@ impl Sorter {
         let mut sorted = SortedRecords {
             layout: self.layout,
             source,
-            current: vec![0; width],
-            upcoming: vec![0; width],
-            has_upcoming: false,
+            batch: Vec::new(),
+            position: 0,
+            last: vec![0; width],
         };
-        sorted.has_upcoming = sorted.source.next(self.layout, &mut sorted.upcoming)?;
+        sorted.source.fill(self.layout, &mut sorted.batch)?;
         Ok(sorted)
     }
 }
 
-fn sorted_positions(data: &[u32], layout: RecordLayout) -> Vec<SortKey> {
+fn sorted_positions(data: &[u32], layout: RecordLayout) -> Vec<u32> {
     let width = layout.width();
-    let lead = layout.key.min(2);
     let mut order: Vec<SortKey> = data
-        .chunks_exact(width)
+        .par_chunks_exact(width)
         .enumerate()
         .map(|(index, record)| {
-            let first = u64::from(record[0]) << 32;
-            let second = if lead == 2 { u64::from(record[1]) } else { 0 };
-            (first | second, index as u32)
+            let mut words = [0; LEADING_WORDS];
+            let lead = layout.key.min(LEADING_WORDS);
+            words[..lead].copy_from_slice(&record[..lead]);
+            words
+                .into_iter()
+                .chain([index as u32])
+                .fold(0, |key, word| key << u32::BITS | SortKey::from(word))
         })
         .collect();
-    order.par_sort_unstable_by(|left, right| {
-        left.0.cmp(&right.0).then_with(|| {
-            let left = left.1 as usize * width;
-            let right = right.1 as usize * width;
-            data[left + lead..left + layout.key].cmp(&data[right + lead..right + layout.key])
-        })
-    });
-    order
+    if layout.key <= LEADING_WORDS {
+        order.par_sort_unstable();
+    } else {
+        let rest = |key: SortKey| {
+            let start = key as u32 as usize * width;
+            &data[start + LEADING_WORDS..start + layout.key]
+        };
+        order.par_sort_unstable_by(|left, right| {
+            (left >> u32::BITS)
+                .cmp(&(right >> u32::BITS))
+                .then_with(|| rest(*left).cmp(rest(*right)))
+        });
+    }
+    order.par_iter().map(|key| *key as u32).collect()
 }
 
 /// Sorted records with duplicates combined according to the layout.
 pub(crate) struct SortedRecords {
     layout: RecordLayout,
     source: Source,
-    current: Vec<u32>,
-    upcoming: Vec<u32>,
-    has_upcoming: bool,
+    /// Empty only at the end.
+    batch: Vec<u32>,
+    /// Start of the upcoming record in the batch.
+    position: usize,
+    /// The last record of the batch before.
+    last: Vec<u32>,
 }
 
 impl SortedRecords {
     pub(crate) fn peek(&self) -> Option<&[u32]> {
-        self.has_upcoming.then_some(self.upcoming.as_slice())
+        self.batch
+            .get(self.position..self.position + self.layout.width())
     }
 
     pub(crate) fn next(&mut self) -> io::Result<Option<&[u32]>> {
-        if !self.has_upcoming {
+        let start = self.position;
+        let end = start + self.layout.width();
+        if end > self.batch.len() {
             return Ok(None);
         }
-        std::mem::swap(&mut self.current, &mut self.upcoming);
-        self.has_upcoming = self.source.next(self.layout, &mut self.upcoming)?;
-        while self.layout.sum_counts
-            && self.has_upcoming
-            && self.current[..self.layout.key] == self.upcoming[..self.layout.key]
-        {
-            add_count(&mut self.current, &self.upcoming);
-            self.has_upcoming = self.source.next(self.layout, &mut self.upcoming)?;
+        if end < self.batch.len() {
+            self.position = end;
+            return Ok(Some(&self.batch[start..end]));
         }
-        Ok(Some(&self.current))
+        self.last.copy_from_slice(&self.batch[start..end]);
+        self.advance()?;
+        Ok(Some(&self.last))
+    }
+
+    /// Moves the upcoming records to `batch`, or none at the end.
+    pub(crate) fn next_batch(&mut self, batch: &mut Vec<u32>) -> io::Result<()> {
+        batch.clear();
+        batch.extend_from_slice(&self.batch[self.position..]);
+        self.advance()
+    }
+
+    fn advance(&mut self) -> io::Result<()> {
+        self.position = 0;
+        self.source.fill(self.layout, &mut self.batch)
     }
 }
 
@@ -203,29 +232,67 @@ enum Source {
 }
 
 impl Source {
-    fn next(&mut self, layout: RecordLayout, record: &mut [u32]) -> io::Result<bool> {
+    /// Replaces the contents of `batch` with the next records.
+    fn fill(&mut self, layout: RecordLayout, batch: &mut Vec<u32>) -> io::Result<()> {
         match self {
-            Self::Memory(run) => run.next(layout, record),
-            Self::Merge(merge) => merge.next(layout, record),
+            Self::Memory(run) => {
+                run.fill(layout, batch);
+                Ok(())
+            }
+            Self::Merge(merge) => merge.fill(layout, batch),
         }
     }
 }
 
 struct MemoryRun {
     data: Vec<u32>,
-    order: Vec<SortKey>,
+    order: Vec<u32>,
     next: usize,
 }
 
 impl MemoryRun {
-    fn next(&mut self, layout: RecordLayout, record: &mut [u32]) -> io::Result<bool> {
-        let Some(&(_, index)) = self.order.get(self.next) else {
-            return Ok(false);
-        };
-        let start = index as usize * layout.width();
-        record.copy_from_slice(&self.data[start..start + layout.width()]);
-        self.next += 1;
-        Ok(true)
+    fn record(&self, layout: RecordLayout, position: usize) -> Option<&[u32]> {
+        let start = *self.order.get(position)? as usize * layout.width();
+        self.data.get(start..start + layout.width())
+    }
+
+    fn fill(&mut self, layout: RecordLayout, batch: &mut Vec<u32>) {
+        let width = layout.width();
+        let end = self.order.len().min(self.next + BATCH_RECORDS);
+        let positions = &self.order[self.next..end];
+        batch.resize(positions.len() * width, 0);
+        // Records are all over the memory, so most time is spent waiting for it.
+        batch
+            .par_chunks_mut(BATCH_RECORDS / 8 * width)
+            .zip(positions.par_chunks(BATCH_RECORDS / 8))
+            .for_each(|(records, positions)| {
+                for (record, position) in records.chunks_exact_mut(width).zip(positions) {
+                    let start = *position as usize * width;
+                    record.copy_from_slice(&self.data[start..start + width]);
+                }
+            });
+        self.next = end;
+        if !layout.sum_counts || batch.is_empty() {
+            return;
+        }
+
+        let mut last = 0;
+        for start in (width..batch.len()).step_by(width) {
+            let (before, record) = batch.split_at_mut(start);
+            if before[last..last + layout.key] == record[..layout.key] {
+                add_count(&mut before[last..last + width], &record[..width]);
+            } else {
+                last += width;
+                batch.copy_within(start..start + width, last);
+            }
+        }
+        batch.truncate(last + width);
+        while let Some(record) = self.record(layout, self.next)
+            && record[..layout.key] == batch[last..last + layout.key]
+        {
+            add_count(&mut batch[last..], record);
+            self.next += 1;
+        }
     }
 }
 
@@ -251,33 +318,22 @@ impl SpillWriter {
         })
     }
 
-    /// Appends one run, combining equal neighbours so that repeated n-grams
-    /// take up space only once per run.
-    fn write_run(
-        &mut self,
-        layout: RecordLayout,
-        mut next: impl FnMut(&mut [u32]) -> io::Result<bool>,
-    ) -> io::Result<()> {
+    /// Appends one run. Equal records have been combined, so that repeated
+    /// n-grams take up space only once per run.
+    fn write_run(&mut self, layout: RecordLayout, source: &mut Source) -> io::Result<()> {
         let start = self.offset;
         let mut buffer = Vec::with_capacity(WRITE_BYTES + layout.width() * WORD);
-        let mut pending = vec![0; layout.width()];
-        let mut record = vec![0; layout.width()];
-        let mut has_pending = next(&mut pending)?;
-        while has_pending {
-            has_pending = next(&mut record)?;
-            if has_pending && layout.sum_counts && record[..layout.key] == pending[..layout.key] {
-                add_count(&mut pending, &record);
-                continue;
+        let mut batch = Vec::new();
+        loop {
+            source.fill(layout, &mut batch)?;
+            if batch.is_empty() {
+                break;
             }
-            for word in &pending {
-                buffer.extend_from_slice(&word.to_le_bytes());
-            }
-            if buffer.len() >= WRITE_BYTES {
+            for words in batch.chunks(WRITE_BYTES / WORD) {
+                buffer.extend(words.iter().flat_map(|word| word.to_le_bytes()));
                 self.flush(&mut buffer)?;
             }
-            std::mem::swap(&mut pending, &mut record);
         }
-        self.flush(&mut buffer)?;
         self.runs.push(Run {
             start,
             end: self.offset,
@@ -305,8 +361,8 @@ fn merge_pass(
     );
     let mut merged = SpillWriter::create(temp_prefix)?;
     for runs in spill.runs.chunks(MERGE_FAN_IN) {
-        let mut merge = Merge::open(&spill.file, runs, layout, budget)?;
-        merged.write_run(layout, |record| merge.next(layout, record))?;
+        let merge = Merge::open(&spill.file, runs, layout, budget)?;
+        merged.write_run(layout, &mut Source::Merge(merge))?;
     }
     Ok(merged)
 }
@@ -347,18 +403,29 @@ impl Merge {
         Ok(merge)
     }
 
-    fn next(&mut self, layout: RecordLayout, record: &mut [u32]) -> io::Result<bool> {
-        let Some(top) = self.heap.first_mut() else {
-            return Ok(false);
-        };
+    fn fill(&mut self, layout: RecordLayout, batch: &mut Vec<u32>) -> io::Result<()> {
         let width = layout.width();
-        record.copy_from_slice(&top.words[top.position..top.position + width]);
-        top.position += width;
-        if top.position == top.words.len() && !top.refill()? {
-            self.heap.swap_remove(0);
+        batch.clear();
+        while let Some(top) = self.heap.first_mut() {
+            let record = &top.words[top.position..top.position + width];
+            let last = batch.len().saturating_sub(width);
+            if layout.sum_counts
+                && !batch.is_empty()
+                && batch[last..last + layout.key] == record[..layout.key]
+            {
+                add_count(&mut batch[last..], record);
+            } else if batch.len() == BATCH_RECORDS * width {
+                break;
+            } else {
+                batch.extend_from_slice(record);
+            }
+            top.position += width;
+            if top.position == top.words.len() && !top.refill()? {
+                self.heap.swap_remove(0);
+            }
+            self.sift_down(0, layout.key);
         }
-        self.sift_down(0, layout.key);
-        Ok(true)
+        Ok(())
     }
 
     fn sift_down(&mut self, mut index: usize, key: usize) {
@@ -550,6 +617,51 @@ mod tests {
         // 36 bytes per record: 10 records a run needs several merge passes.
         for budget in [1, 360, 36_000] {
             assert_eq!(collect(5000, budget), in_memory, "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn equal_records_are_combined_across_batches() {
+        let count = 5 * BATCH_RECORDS;
+        for budget in [usize::MAX, 1 << 20] {
+            let sorted = collect(count, budget);
+            assert_eq!(sorted.len(), 9 * 9 * 9, "budget {budget}");
+            assert_eq!(
+                sorted.iter().map(|(_, count)| count).sum::<u64>(),
+                count as u64
+            );
+        }
+    }
+
+    #[test]
+    fn records_are_the_same_one_by_one_and_in_batches() {
+        let layout = RecordLayout {
+            key: 1,
+            payload: 0,
+            sum_counts: false,
+        };
+        let count = 2 * BATCH_RECORDS as u32 + 5;
+        for budget in [usize::MAX, 1 << 16] {
+            let mut sorter = Sorter::new(layout, &std::env::temp_dir().join("kenlm"), budget);
+            for word in (0..count).rev() {
+                sorter.push(&[word]).unwrap();
+            }
+            let mut sorted = sorter.finish().unwrap();
+            let mut words = Vec::new();
+            for _ in 0..BATCH_RECORDS + 1 {
+                assert_eq!(sorted.peek(), Some([words.len() as u32].as_slice()));
+                words.extend_from_slice(sorted.next().unwrap().unwrap());
+            }
+            let mut batch = Vec::new();
+            loop {
+                sorted.next_batch(&mut batch).unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                words.extend_from_slice(&batch);
+            }
+            assert!(words.into_iter().eq(0..count));
+            assert!(sorted.peek().is_none() && sorted.next().unwrap().is_none());
         }
     }
 

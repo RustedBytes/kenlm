@@ -3,6 +3,11 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `lmplz` is two to three times faster on computers with several processors. It
+  sorts, estimates and writes n-grams with all of them. `--threads` limits them.
+
 ## [0.1.1] - 2026-12-26
 
 - `query` adds up the total in double precision. The total and the perplexity

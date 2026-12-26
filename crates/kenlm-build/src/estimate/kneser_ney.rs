@@ -10,10 +10,13 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 
 use kenlm_core::NGramEntry;
+use kenlm_core::format::murmur_hash64a;
+use rayon::prelude::*;
 
 use crate::estimate::config::{CountOptions, ExternalCountConfig};
 use crate::estimate::count::CountMap;
@@ -49,13 +52,30 @@ pub(crate) struct KneserNeyConfig<'a> {
 }
 
 struct Vocabulary {
-    ids: HashMap<Box<str>, u32>,
+    ids: HashMap<Box<str>, u32, BuildHasherDefault<WordHasher>>,
+}
+
+/// The hash function of KenLM, which is fast for short words.
+#[derive(Default)]
+struct WordHasher(u64);
+
+impl Hasher for WordHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = murmur_hash64a(bytes, self.0);
+    }
+
+    /// Strings end with a constant byte, which does not matter for whole words.
+    fn write_u8(&mut self, _: u8) {}
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 impl Vocabulary {
     fn new() -> Self {
         let mut vocabulary = Self {
-            ids: HashMap::new(),
+            ids: HashMap::default(),
         };
         for word in [UNK, BOS, EOS] {
             vocabulary
@@ -255,37 +275,35 @@ impl FullCounts {
         }
 
         let mut gamma_sorters = gamma_sorters.into_iter();
-        let mut probabilities = Vec::with_capacity(order);
-        let mut gammas = Vec::with_capacity(order);
-        for ((adjusted, output), discount) in adjuster
+        let stages = adjuster
             .sorters
             .into_iter()
             .zip(probability_sorters)
-            .zip(&discounts)
-        {
-            let is_unigram = probabilities.is_empty();
-            let mut gamma_output = if is_unigram {
-                None
-            } else {
-                gamma_sorters.next()
-            };
-            let mut stage = Uninterpolated {
-                length: probabilities.len() + 1,
-                discount: *discount,
-                interpolate_unigrams: config.interpolate_unigrams,
-                output,
-            };
-            stage
-                .run(
-                    adjusted.finish().map_err(CountError::Io)?,
-                    gamma_output.as_mut(),
-                )
-                .map_err(CountError::Io)?;
-            probabilities.push(stage.output.finish().map_err(CountError::Io)?);
-            if let Some(gamma) = gamma_output {
-                gammas.push(gamma.finish().map_err(CountError::Io)?);
-            }
-        }
+            .zip(discounts)
+            .enumerate()
+            .map(|(index, ((adjusted, output), discount))| {
+                let stage = Uninterpolated {
+                    length: index + 1,
+                    discount,
+                    interpolate_unigrams: config.interpolate_unigrams,
+                    output,
+                    gammas: if index == 0 {
+                        None
+                    } else {
+                        gamma_sorters.next()
+                    },
+                };
+                (stage, adjusted)
+            })
+            .collect::<Vec<_>>();
+        let (probabilities, gammas): (Vec<_>, Vec<_>) = stages
+            .into_par_iter()
+            .map(|(stage, adjusted)| stage.run(adjusted.finish()?))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(CountError::Io)?
+            .into_iter()
+            .unzip();
+        let gammas = gammas.into_iter().flatten().collect();
 
         // The uniform distribution covers <unk> but not <s>.
         let vocabulary_size = (adjuster.statistics[0].kept - 1)
@@ -503,8 +521,8 @@ const MAX_STACK_RECORD: usize = 16;
 
 /// Key: reversed n-gram. Payload: uninterpolated probability, context backoff.
 const PROBABILITY_PAYLOAD: usize = 4;
-/// Key: reversed context. Payload: its backoff.
-const GAMMA_PAYLOAD: usize = 2;
+/// Key: reversed context. Payload: log10 of its backoff.
+const GAMMA_PAYLOAD: usize = 1;
 
 struct Follower {
     word: u32,
@@ -518,16 +536,19 @@ struct Uninterpolated {
     discount: DiscountConfig,
     interpolate_unigrams: bool,
     output: Sorter,
+    /// Unigrams have no context.
+    gammas: Option<Sorter>,
 }
 
 impl Uninterpolated {
+    /// Returns the probabilities and the backoffs.
     fn run(
-        &mut self,
+        mut self,
         mut adjusted: SortedRecords,
-        mut gammas: Option<&mut Sorter>,
-    ) -> io::Result<()> {
+    ) -> io::Result<(SortedRecords, Option<SortedRecords>)> {
         let context_length = self.length - 1;
         let mut context = vec![0; context_length];
+        let mut output = vec![0; self.length + PROBABILITY_PAYLOAD];
         // A context has at most one follower per vocabulary word.
         let mut followers = Vec::<Follower>::new();
         while let Some(record) = adjusted.peek() {
@@ -545,15 +566,18 @@ impl Uninterpolated {
                 });
             }
             let (denominator, gamma) = self.context_totals(&followers);
-            if let Some(gammas) = &mut gammas {
-                let mut record = context.clone();
-                record.resize(context_length + GAMMA_PAYLOAD, 0);
-                put_u64(&mut record[context_length..], gamma.to_bits());
-                gammas.push(&record)?;
+            if let Some(gammas) = &mut self.gammas {
+                let record = &mut output[..context_length + GAMMA_PAYLOAD];
+                record[..context_length].copy_from_slice(&context);
+                record[context_length] = (gamma.log10() as f32).to_bits();
+                gammas.push(record)?;
             }
-            self.write_context(&context, &followers, denominator, gamma)?;
+            output[1..self.length].copy_from_slice(&context);
+            self.write_followers(&mut output, &followers, denominator, gamma)?;
         }
-        Ok(())
+        drop(adjusted);
+        let gammas = self.gammas.map(Sorter::finish).transpose()?;
+        Ok((self.output.finish()?, gammas))
     }
 
     fn context_totals(&self, followers: &[Follower]) -> (f64, f64) {
@@ -573,15 +597,14 @@ impl Uninterpolated {
         (denominator, (discounted + pruned_mass as f64) / denominator)
     }
 
-    fn write_context(
+    /// `record` has the context already.
+    fn write_followers(
         &mut self,
-        context: &[u32],
+        record: &mut [u32],
         followers: &[Follower],
         denominator: f64,
         gamma: f64,
     ) -> io::Result<()> {
-        let mut record = vec![0; self.length + PROBABILITY_PAYLOAD];
-        record[1..self.length].copy_from_slice(context);
         for follower in followers.iter().filter(|follower| !follower.pruned) {
             let count = follower.adjusted as f64;
             let mut probability =
@@ -601,7 +624,7 @@ impl Uninterpolated {
             record[0] = follower.word;
             put_u64(&mut record[self.length..], probability.to_bits());
             put_u64(&mut record[self.length + 2..], weight.to_bits());
-            self.output.push(&record)?;
+            self.output.push(record)?;
         }
         Ok(())
     }
@@ -612,84 +635,174 @@ const OUTPUT_PAYLOAD: usize = 2;
 
 /// Interpolates all orders at once, visiting every n-gram after its suffix.
 fn interpolate(
-    mut probabilities: Vec<SortedRecords>,
-    mut gammas: Vec<SortedRecords>,
+    probabilities: Vec<SortedRecords>,
+    gammas: Vec<SortedRecords>,
     uniform: f64,
     ranks: &[u32],
     mut outputs: Vec<Sorter>,
 ) -> Result<Vec<SortedRecords>, EstimateError> {
     let order = probabilities.len();
-    let mut key = vec![0; order];
-    // suffix_probabilities[n] belongs to the current n-gram of length n.
-    let mut suffix_probabilities = vec![uniform; order + 1];
-    let mut output = Vec::with_capacity(order + OUTPUT_PAYLOAD);
-    let mut length = 1;
-    let mut seen = 0_u64;
-    loop {
-        let suffix = length - 1;
-        let follows = probabilities[suffix]
-            .peek()
-            .is_some_and(|record| record[..suffix] == key[..suffix]);
-        if !follows {
-            if length == 1 {
-                break;
-            }
-            length -= 1;
-            continue;
-        }
-        let Some(record) = probabilities[suffix].next().map_err(CountError::Io)? else {
-            break;
-        };
-        seen += 1;
-        if seen.is_multiple_of(RECORDS_PER_SHUTDOWN_CHECK) {
-            check_shutdown()?;
-        }
-        key[..length].copy_from_slice(&record[..length]);
-        let own = f64::from_bits(get_u64(&record[length..]));
-        let weight = f64::from_bits(get_u64(&record[length + 2..]));
-        let probability = own + weight * suffix_probabilities[suffix];
-        suffix_probabilities[length] = probability;
-        let backoff = match gammas.get_mut(suffix) {
-            Some(gammas) => context_backoff(gammas, &key[..length]).map_err(CountError::Io)?,
-            None => 1.0,
-        };
-
-        output.clear();
-        output.extend(key[..length].iter().rev().map(|id| ranks[*id as usize]));
-        // Rounding can push a probability slightly above one.
-        output.push((probability.log10() as f32).min(0.0).to_bits());
-        output.push((backoff.log10() as f32).to_bits());
-        outputs[suffix].push(&output).map_err(CountError::Io)?;
-        length = (length + 1).min(order);
+    let mut interpolation = Interpolation {
+        key: vec![0; order],
+        suffix_probabilities: vec![uniform; order + 1],
+        length: 1,
+        probabilities,
+        gammas,
+    };
+    let mut batch = vec![Vec::new(); order];
+    let mut next_batch = vec![Vec::new(); order];
+    interpolation.fill(&mut batch)?;
+    while batch.iter().any(|records| !records.is_empty()) {
+        // Only the interpolation itself depends on the order of n-grams.
+        let (filled, written) = rayon::join(
+            || interpolation.fill(&mut next_batch),
+            || {
+                batch.par_iter().zip(&mut outputs).enumerate().try_for_each(
+                    |(index, (records, output))| {
+                        write_interpolated(records, index + 1, ranks, output)
+                    },
+                )
+            },
+        );
+        filled?;
+        written.map_err(CountError::Io)?;
+        std::mem::swap(&mut batch, &mut next_batch);
     }
-    if probabilities.iter().any(|records| records.peek().is_some()) {
+    if interpolation
+        .probabilities
+        .iter()
+        .any(|records| records.peek().is_some())
+    {
         return Err(
             CountError::Io(io::Error::other("n-gram without its suffix in the model")).into(),
         );
     }
-    drop((probabilities, gammas));
-    outputs
-        .into_iter()
-        .map(|output| {
-            output
-                .finish()
-                .map_err(|error| CountError::Io(error).into())
-        })
-        .collect()
+    drop(interpolation);
+    Ok(outputs
+        .into_par_iter()
+        .map(Sorter::finish)
+        .collect::<io::Result<_>>()
+        .map_err(CountError::Io)?)
 }
 
-/// Backoff of `context`, or one if nothing follows it in the corpus.
-fn context_backoff(gammas: &mut SortedRecords, context: &[u32]) -> io::Result<f64> {
+/// Key: reversed n-gram. Payload: probability, log10 backoff.
+const INTERPOLATED_PAYLOAD: usize = 3;
+/// N-grams that are interpolated before they are written.
+const INTERPOLATED_BATCH: u64 = 1 << 16;
+
+struct Interpolation {
+    probabilities: Vec<SortedRecords>,
+    gammas: Vec<SortedRecords>,
+    key: Vec<u32>,
+    /// The item `n` belongs to the current n-gram of length `n`.
+    suffix_probabilities: Vec<f64>,
+    /// The length of the next n-gram if it extends the current one.
+    length: usize,
+}
+
+impl Interpolation {
+    /// Replaces the records in `batch` with the next ones, by order. There are
+    /// none at the end.
+    fn fill(&mut self, batch: &mut [Vec<u32>]) -> Result<(), EstimateError> {
+        check_shutdown()?;
+        batch.iter_mut().for_each(Vec::clear);
+        let mut count = 0;
+        while count < INTERPOLATED_BATCH {
+            let length = self.length;
+            let suffix = length - 1;
+            let follows = self.probabilities[suffix]
+                .peek()
+                .is_some_and(|record| record[..suffix] == self.key[..suffix]);
+            if !follows {
+                if length == 1 {
+                    break;
+                }
+                self.length -= 1;
+                continue;
+            }
+            let Some(record) = self.probabilities[suffix].next().map_err(CountError::Io)? else {
+                break;
+            };
+            count += 1;
+            self.key[..length].copy_from_slice(&record[..length]);
+            let own = f64::from_bits(get_u64(&record[length..]));
+            let weight = f64::from_bits(get_u64(&record[length + 2..]));
+            let probability = own + weight * self.suffix_probabilities[suffix];
+            self.suffix_probabilities[length] = probability;
+            let key = &self.key[..length];
+            let backoff = match self.gammas.get_mut(suffix) {
+                Some(gammas) => context_backoff(gammas, key).map_err(CountError::Io)?,
+                None => 0.0,
+            };
+            let records = &mut batch[suffix];
+            records.extend_from_slice(key);
+            let bits = probability.to_bits();
+            records.extend([bits as u32, (bits >> 32) as u32, backoff.to_bits()]);
+            self.length = (length + 1).min(self.key.len());
+        }
+        Ok(())
+    }
+}
+
+/// Sorts interpolated n-grams of one order by their words.
+fn write_interpolated(
+    records: &[u32],
+    length: usize,
+    ranks: &[u32],
+    output: &mut Sorter,
+) -> io::Result<()> {
+    let mut sorted = vec![0; length + OUTPUT_PAYLOAD];
+    for record in records.chunks_exact(length + INTERPOLATED_PAYLOAD) {
+        for (rank, id) in sorted.iter_mut().zip(record[..length].iter().rev()) {
+            *rank = ranks[*id as usize];
+        }
+        let probability = f64::from_bits(get_u64(&record[length..]));
+        // Rounding can push a probability slightly above one.
+        sorted[length] = (probability.log10() as f32).min(0.0).to_bits();
+        sorted[length + 1] = record[length + 2];
+        output.push(&sorted)?;
+    }
+    Ok(())
+}
+
+/// Log10 of the backoff of `context`, or zero if nothing follows it in the corpus.
+fn context_backoff(gammas: &mut SortedRecords, context: &[u32]) -> io::Result<f32> {
     while let Some(record) = gammas.peek() {
         match record[..context.len()].cmp(context) {
             Ordering::Less => {
                 gammas.next()?;
             }
-            Ordering::Equal => return Ok(f64::from_bits(get_u64(&record[context.len()..]))),
+            Ordering::Equal => return Ok(f32::from_bits(record[context.len()])),
             Ordering::Greater => break,
         }
     }
-    Ok(1.0)
+    Ok(0.0)
+}
+
+/// Lines of the ARPA file that are formatted at once.
+const ARPA_CHUNK: usize = 1 << 10;
+
+fn arpa_lines(
+    records: &[u32],
+    length: usize,
+    has_backoff: bool,
+    words: &[Box<str>],
+) -> io::Result<Vec<u8>> {
+    let mut lines = Vec::with_capacity(ARPA_CHUNK * 64);
+    for record in records.chunks_exact(length + OUTPUT_PAYLOAD) {
+        write!(lines, "{}", f32::from_bits(record[length]))?;
+        let mut separator = b'\t';
+        for rank in &record[..length] {
+            lines.push(separator);
+            lines.extend_from_slice(words[*rank as usize].as_bytes());
+            separator = b' ';
+        }
+        if has_backoff {
+            write!(lines, "\t{}", f32::from_bits(record[length + 1]))?;
+        }
+        lines.push(b'\n');
+    }
+    Ok(lines)
 }
 
 /// Finished model, ready to be read once in ARPA order.
@@ -726,17 +839,24 @@ impl Estimates {
                 continue;
             }
             writeln!(writer, "\\{length}-grams:")?;
-            while let Some(record) = records.next()? {
-                write!(writer, "{}", f32::from_bits(record[length]))?;
-                let mut separator = '\t';
-                for rank in &record[..length] {
-                    write!(writer, "{separator}{}", self.words[*rank as usize])?;
-                    separator = ' ';
+            let (mut batch, mut next_batch) = (Vec::new(), Vec::new());
+            records.next_batch(&mut batch)?;
+            while !batch.is_empty() {
+                let words = &self.words;
+                let (text, read) = rayon::join(
+                    || {
+                        batch
+                            .par_chunks(ARPA_CHUNK * (length + OUTPUT_PAYLOAD))
+                            .map(|records| arpa_lines(records, length, length < order, words))
+                            .collect::<io::Result<Vec<_>>>()
+                    },
+                    || records.next_batch(&mut next_batch),
+                );
+                read?;
+                for lines in text? {
+                    writer.write_all(&lines)?;
                 }
-                if length < order {
-                    write!(writer, "\t{}", f32::from_bits(record[length + 1]))?;
-                }
-                writeln!(writer)?;
+                std::mem::swap(&mut batch, &mut next_batch);
             }
             writeln!(writer)?;
         }
