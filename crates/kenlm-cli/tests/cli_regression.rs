@@ -156,6 +156,22 @@ fn lmplz_accepts_options_after_discount_fallback() {
 }
 
 #[test]
+fn query_totals_stay_exact_for_long_corpora() {
+    let query = env!("CARGO_BIN_EXE_query");
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lm/test.arpa");
+    let total = |sentences: usize| {
+        let corpus = "looking on a little more\n".repeat(sentences);
+        let output = run_with_stdin(query, &["-v", "summary", model], &corpus);
+        assert_success(&output);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (_, total) = text.split_once("total_log10=").unwrap();
+        total.split(' ').next().unwrap().parse::<f64>().unwrap()
+    };
+    let expected = total(1) * 50_000.0;
+    assert!((total(50_000) - expected).abs() < 0.01);
+}
+
+#[test]
 fn query_applies_the_load_mode() {
     let temp = TempDir::new("query-load-mode");
     let binary = temp.path().join("model.bin");

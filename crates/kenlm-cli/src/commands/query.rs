@@ -136,7 +136,8 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let mut total_score = 0.0_f32;
+    // Rounding errors would add up in f32.
+    let mut total_score = 0.0_f64;
     let mut total_oov = 0_u64;
     let mut total_tokens = 0_u64;
     let mut sentence_count = 0_u64;
@@ -174,7 +175,7 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
                     }
                 }
             }
-            total_score += sentence_score;
+            total_score += f64::from(sentence_score);
             if print_sentence
                 && writeln!(
                     out,
@@ -194,7 +195,7 @@ pub fn query_main(args: impl IntoIterator<Item = String>) -> i32 {
     }
     if print_summary {
         let ppl_tokens = total_tokens.max(1) as f64;
-        let perplexity = 10.0_f64.powf(-f64::from(total_score) / ppl_tokens);
+        let perplexity = 10.0_f64.powf(-total_score / ppl_tokens);
         if writeln!(
             out,
             "Summary: sentences={sentence_count} tokens={total_tokens} total_log10={total_score:.10} oov={total_oov} perplexity={perplexity:.10}"
