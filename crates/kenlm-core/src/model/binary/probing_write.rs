@@ -1,4 +1,5 @@
 use crate::model::arpa_stream::{ArpaStream, ArpaUnigrams, NGramSource, Unigrams};
+use crate::model::binary::blanks::Blanks;
 use crate::model::binary::layout::{advance, probing_search_layout};
 use crate::model::binary::probing_read::probing_combine_word_hash;
 use crate::model::binary::shared::{
@@ -69,8 +70,17 @@ fn build_hashed_binary(
         validate_rest_lower_models(model, lower_models)?;
     }
     let unigrams = Unigrams::of_model(model);
+    let blanks = Blanks::of(model);
+    let ngrams = |order| {
+        model.ngrams.known(order).chain(
+            blanks
+                .order(order)
+                .iter()
+                .map(|(ids, entry)| (ids.as_slice(), *entry)),
+        )
+    };
     let counts = (2..=model.order)
-        .map(|order| model.ngrams.known(order).count() as u64)
+        .map(|order| ngrams(order).count() as u64)
         .collect::<Vec<_>>();
     let mut tables = HashedTables::new(
         &unigrams.words,
@@ -87,7 +97,7 @@ fn build_hashed_binary(
         tables.write_unigram(id, *prob, *backoff, rest_cost);
     }
     for order in 2..=model.order {
-        for (ids, entry) in model.ngrams.known(order) {
+        for (ids, entry) in ngrams(order) {
             let rest_cost = match rest_build {
                 RestBuild::Lower(lower) if order < model.order => {
                     let words = model.ngrams.words_of(ids).cloned().collect::<Vec<_>>();
@@ -103,7 +113,7 @@ fn build_hashed_binary(
     let raise_rest = tables.rest && matches!(rest_build, RestBuild::Max);
     let mut keys = Vec::with_capacity(model.order);
     for order in (2..=model.order).rev() {
-        for (ids, entry) in model.ngrams.known(order) {
+        for (ids, entry) in ngrams(order) {
             keys.clear();
             keys.extend(probing_keys(ids));
             let rest_cost = if order < model.order {
@@ -142,6 +152,10 @@ pub(crate) fn stream_probing_binary(
         stream.for_each(order, |ids, entry| {
             keys.clear();
             keys.extend(probing_keys(ids));
+            // Pruned files may lack the context, which only a model can add.
+            if order > 2 && tables.find(order - 1, keys[order - 2]).is_none() {
+                return Err(KenlmError::InvalidBinaryHeader);
+            }
             if !tables.insert(order, keys[order - 1], entry, entry.prob)? {
                 // A repeated n-gram, or two with the same key.
                 return Err(KenlmError::InvalidBinaryHeader);
@@ -256,7 +270,8 @@ impl HashedTables {
     ///
     /// The longest suffix does the same for shorter ones, so they need nothing.
     fn mark_suffix(&mut self, keys: &[u64], rest: Option<f32>) {
-        // Only pruned models lack the suffix that is one word shorter.
+        // Every n-gram has the suffix that is one word shorter: models add it as
+        // a blank, and streams fail without it.
         let longest = (2..keys.len())
             .rev()
             .find_map(|length| self.find(length, keys[length - 1]));

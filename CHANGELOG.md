@@ -14,6 +14,10 @@ All crates of the workspace share one version and follow
   instead of returning nothing. `write_arpa`, `filter` and
   `filter_arpa_phrase_multiple` work with tries too; the latter returns a
   `Result`.
+- `build_binary` keeps n-grams whose context is missing from pruned ARPA files,
+  like C++ KenLM. Binary files could not reach them, so they scored such text
+  differently than the ARPA file. The context is added with the probability of
+  backing off and a backoff of 0.
 
 ## [0.2.0] - 2026-12-26
 

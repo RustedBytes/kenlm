@@ -1737,6 +1737,36 @@ fn interpolate_explicit_weights_writes_arpa() {
 }
 
 #[test]
+fn build_binary_keeps_ngrams_whose_context_is_missing() {
+    let temp = TempDir::new("build-binary-missing-contexts");
+    let arpa = fixture("lm/test.arpa");
+    // `lm/test.arpa` has "also would consider" without "would consider".
+    let sentence = "also would consider higher looking\n";
+    let expected = stdout(&run_with_stdin(
+        env!("CARGO_BIN_EXE_query"),
+        &["-v", "sentence", arpa.to_str().unwrap()],
+        sentence,
+    ));
+    assert!(expected.contains("Total: -17.609458"));
+    for kind in ["probing", "trie"] {
+        let path = temp.path().join(kind);
+        let output = Command::new(env!("CARGO_BIN_EXE_build_binary"))
+            .arg(kind)
+            .arg(&arpa)
+            .arg(&path)
+            .output()
+            .expect("failed to run build_binary");
+        assert_success(&output);
+        let scored = stdout(&run_with_stdin(
+            env!("CARGO_BIN_EXE_query"),
+            &["-v", "sentence", path.to_str().unwrap()],
+            sentence,
+        ));
+        assert_eq!(scored, expected, "{kind}");
+    }
+}
+
+#[test]
 fn interpolate_reads_the_ngrams_of_binary_tries() {
     let temp = TempDir::new("interpolate-trie");
     let arpa = fixture("lm/test.arpa");

@@ -3,6 +3,7 @@ mod records;
 mod rows;
 
 use crate::model::arpa_stream::{ArpaStream, ArpaUnigrams, NGramSource, Unigrams};
+use crate::model::binary::blanks::Blanks;
 use crate::model::binary::layout::{
     advance, sorted_vocab_size, trie_quant_size, trie_search_layout,
 };
@@ -72,38 +73,24 @@ pub(crate) fn stream_trie_binary(
     build(stream, unigrams.view(), options, include_vocab)
 }
 
-/// The n-grams of a model that fit into a trie.
+/// The n-grams of a model, with the contexts that tries need.
 struct ModelNGrams<'a> {
     model: &'a Model,
     counts: Vec<u64>,
-    /// Whether some n-grams lack the one without their first word. Tries have
-    /// no place for them. Only pruned models have such.
-    has_orphans: bool,
+    blanks: Blanks,
 }
 
 impl<'a> ModelNGrams<'a> {
     fn new(model: &'a Model) -> Self {
-        let mut source = Self {
-            model,
-            counts: Vec::new(),
-            has_orphans: (3..=model.order).any(|order| {
-                model
-                    .ngrams
-                    .known(order)
-                    .any(|(ids, _)| model.ngrams.get(&ids[1..]).is_none())
-            }),
-        };
-        source.counts = (2..=model.order)
-            .map(|order| source.fitting(order).count() as u64)
+        let blanks = Blanks::of(model);
+        let counts = (2..=model.order)
+            .map(|order| (model.ngrams.known(order).count() + blanks.order(order).len()) as u64)
             .collect();
-        source
-    }
-
-    fn fitting(&self, order: usize) -> impl Iterator<Item = (&[u32], Entry)> {
-        self.model.ngrams.known(order).filter(move |(ids, _)| {
-            !self.has_orphans
-                || (1..order - 1).all(|start| self.model.ngrams.get(&ids[start..]).is_some())
-        })
+        Self {
+            model,
+            counts,
+            blanks,
+        }
     }
 }
 
@@ -117,8 +104,14 @@ impl NGramSource for ModelNGrams<'_> {
         order: usize,
         mut callback: impl FnMut(&[u32], Entry) -> Result<()>,
     ) -> Result<()> {
-        self.fitting(order)
-            .try_for_each(|(ids, entry)| callback(ids, entry))
+        self.model
+            .ngrams
+            .known(order)
+            .try_for_each(|(ids, entry)| callback(ids, entry))?;
+        self.blanks
+            .order(order)
+            .iter()
+            .try_for_each(|(ids, entry)| callback(ids, *entry))
     }
 }
 
