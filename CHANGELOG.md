@@ -3,6 +3,18 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-27
+
+- `interpolate` and `linear_interpolate` read the n-grams of KenLM tries. They
+  silently left out every n-gram of binary models, so the result held only the
+  n-grams of the ARPA models. Hash tables, which hold no words of n-grams, are
+  now an error.
+- `Model::ngrams` lists the n-grams of KenLM tries with vocabulary strings. It
+  returns a `Result`, and fails for hash tables and tries without strings
+  instead of returning nothing. `write_arpa`, `filter` and
+  `filter_arpa_phrase_multiple` work with tries too; the latter returns a
+  `Result`.
+
 ## [0.2.0] - 2026-12-26
 
 - The license is LGPL-2.1-or-later, like that of KenLM. Versions 0.1.0 and 0.1.1
@@ -37,6 +49,7 @@ First release, on crates.io and GitHub.
   Android libraries.
 - Command-line tools `lmplz`, `build_binary`, `query` and others.
 
+[0.3.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.3.0
 [0.2.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.2.0
 [0.1.1]: https://github.com/RustedBytes/kenlm/releases/tag/v0.1.1
 [0.1.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.1.0
