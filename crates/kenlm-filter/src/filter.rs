@@ -123,8 +123,8 @@ pub fn parse_phrase_vocab(input: &str) -> PhraseVocab {
 ///
 /// # Errors
 ///
-/// Fails if writing fails. Models from KenLM binary files
-/// have no n-grams to filter.
+/// Fails if writing fails or the model cannot list its n-grams, like KenLM
+/// hash tables.
 pub fn filter_arpa<W: Write>(
     model: &Model,
     vocab: &HashSet<String>,
@@ -135,7 +135,7 @@ pub fn filter_arpa<W: Write>(
         return model.write_arpa(writer);
     }
 
-    let entries = model.ngrams();
+    let entries = model.ngrams()?;
     let kept = entries
         .iter()
         .filter(|entry| keep_entry(entry, vocab, config.context_only))
@@ -172,14 +172,14 @@ pub fn filter_arpa_for_vocab_text<W: Write>(
 ///
 /// # Errors
 ///
-/// Fails if writing fails.
+/// Fails if writing fails or the model cannot list its n-grams.
 pub fn filter_arpa_phrase_union<W: Write>(
     model: &Model,
     phrases: &PhraseVocab,
     context_only: bool,
     writer: &mut W,
 ) -> Result<()> {
-    let entries = model.ngrams();
+    let entries = model.ngrams()?;
     let kept = entries
         .iter()
         .filter(|entry| {
@@ -202,13 +202,17 @@ pub fn filter_arpa_phrase_union<W: Write>(
 /// Returns the n-grams that match each sentence.
 ///
 /// With `context_only` the last word of each n-gram may be any word.
+///
+/// # Errors
+///
+/// Fails if the model cannot list its n-grams.
 pub fn filter_arpa_phrase_multiple(
     model: &Model,
     phrases: &PhraseVocab,
     context_only: bool,
-) -> Vec<Vec<NGramEntry>> {
+) -> Result<Vec<Vec<NGramEntry>>> {
     let mut outputs = vec![Vec::<NGramEntry>::new(); phrases.sentence_count()];
-    for entry in model.ngrams() {
+    for entry in model.ngrams()? {
         for sentence in phrases.matching_sentences(entry_filter_words(&entry, context_only)) {
             if let Some(output) = outputs.get_mut(sentence) {
                 output.push(entry.clone());
@@ -221,7 +225,7 @@ pub fn filter_arpa_phrase_multiple(
         outputs.iter().map(Vec::len).sum::<usize>(),
         context_only
     );
-    outputs
+    Ok(outputs)
 }
 
 /// Copies the lines whose n-gram is made only of words in `vocab`.

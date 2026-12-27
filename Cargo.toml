@@ -3,19 +3,19 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.101"
 license = "LGPL-2.1-or-later"
 repository = "https://github.com/RustedBytes/kenlm"
 
 [workspace.dependencies]
-kenlm-build = { version = "0.2.0", path = "crates/kenlm-build" }
+kenlm-build = { version = "0.3.0", path = "crates/kenlm-build" }
 # Members opt out of the compression features individually, which only works
 # when they are not enabled here.
-kenlm-core = { version = "0.2.0", path = "crates/kenlm-core", default-features = false }
-kenlm-filter = { version = "0.2.0", path = "crates/kenlm-filter" }
-kenlm-interpolate = { version = "0.2.0", path = "crates/kenlm-interpolate" }
+kenlm-core = { version = "0.3.0", path = "crates/kenlm-core", default-features = false }
+kenlm-filter = { version = "0.3.0", path = "crates/kenlm-filter" }
+kenlm-interpolate = { version = "0.3.0", path = "crates/kenlm-interpolate" }
 
 bzip2 = "0.6"
 clap = { version = "4.6.10", features = ["derive"] }

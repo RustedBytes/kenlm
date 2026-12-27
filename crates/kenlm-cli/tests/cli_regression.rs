@@ -1737,6 +1737,77 @@ fn interpolate_explicit_weights_writes_arpa() {
 }
 
 #[test]
+fn build_binary_keeps_ngrams_whose_context_is_missing() {
+    let temp = TempDir::new("build-binary-missing-contexts");
+    let arpa = fixture("lm/test.arpa");
+    // `lm/test.arpa` has "also would consider" without "would consider".
+    let sentence = "also would consider higher looking\n";
+    let expected = stdout(&run_with_stdin(
+        env!("CARGO_BIN_EXE_query"),
+        &["-v", "sentence", arpa.to_str().unwrap()],
+        sentence,
+    ));
+    assert!(expected.contains("Total: -17.609458"));
+    for kind in ["probing", "trie"] {
+        let path = temp.path().join(kind);
+        let output = Command::new(env!("CARGO_BIN_EXE_build_binary"))
+            .arg(kind)
+            .arg(&arpa)
+            .arg(&path)
+            .output()
+            .expect("failed to run build_binary");
+        assert_success(&output);
+        let scored = stdout(&run_with_stdin(
+            env!("CARGO_BIN_EXE_query"),
+            &["-v", "sentence", path.to_str().unwrap()],
+            sentence,
+        ));
+        assert_eq!(scored, expected, "{kind}");
+    }
+}
+
+#[test]
+fn interpolate_reads_the_ngrams_of_binary_tries() {
+    let temp = TempDir::new("interpolate-trie");
+    let arpa = fixture("lm/test.arpa");
+    let build = |kind: &str| {
+        let path = temp.path().join(kind);
+        let output = Command::new(env!("CARGO_BIN_EXE_build_binary"))
+            .arg(kind)
+            .arg(&arpa)
+            .arg(&path)
+            .output()
+            .expect("failed to run build_binary");
+        assert_success(&output);
+        path
+    };
+    let interpolate = |first: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_interpolate"))
+            .arg("-m")
+            .arg(first)
+            .arg(&arpa)
+            .arg("-w")
+            .arg("0.25")
+            .arg("0.75")
+            .output()
+            .expect("failed to run interpolate")
+    };
+
+    // The bigrams of the trie count, so they keep their probability.
+    let output = interpolate(&build("trie"));
+    assert_success(&output);
+    let text = stdout(&output);
+    assert!(text.contains("-1.285941\tlooking\t-0.477121"));
+    assert!(text.contains("-0.4638903\tlooking on\t-0.477121"));
+
+    // Hash tables hold no words of n-grams, which is an error.
+    let output = interpolate(&build("probing"));
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("hash tables"));
+    assert!(!stdout(&output).contains("\\data\\"));
+}
+
+#[test]
 fn interpolate_reads_intermediate_models_with_explicit_weights() {
     let temp = TempDir::new("interpolate-intermediate");
     let left = temp.path().join("left");

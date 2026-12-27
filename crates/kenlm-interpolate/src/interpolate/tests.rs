@@ -169,8 +169,8 @@ fn tunes_weights_from_intermediate_heldout() {
     let left = dir.join("left");
     let right = dir.join("right");
     std::fs::create_dir_all(&dir).unwrap();
-    let left_entries = unigram_model(-0.1, -2.0).ngrams();
-    let right_entries = unigram_model(-2.0, -0.1).ngrams();
+    let left_entries = unigram_model(-0.1, -2.0).ngrams().unwrap();
+    let right_entries = unigram_model(-2.0, -0.1).ngrams().unwrap();
     write_intermediate(&left, 1, &left_entries).unwrap();
     write_intermediate(&right, 1, &right_entries).unwrap();
 

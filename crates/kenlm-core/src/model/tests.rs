@@ -27,6 +27,7 @@ use crate::model::binary::types::{
 };
 use crate::model::config::{Config, LoadMethod};
 use crate::model::convert::{BinaryFormat, convert_model};
+use crate::model::entry::NGramEntry;
 use crate::model::error::KenlmError;
 use crate::model::io_util::{bitpack_get, bitpack_set, murmur_hash64a};
 use crate::model::language_model::Model;
@@ -149,7 +150,7 @@ fn loads_fixture_arpa() {
     assert!(model.vocabulary().contains("<unk>"));
     assert_eq!(model.vocabulary().index("<unk>"), Some(0));
     assert_eq!(model.vocabulary().index(","), Some(1));
-    assert_eq!(model.ngrams().len(), 105);
+    assert_eq!(model.ngrams().unwrap().len(), 105);
 }
 
 #[test]
@@ -636,7 +637,10 @@ fn writes_parseable_arpa() {
     model.write_arpa(&mut bytes).unwrap();
     let round_trip = Model::from_arpa_reader(BufReader::new(bytes.as_slice())).unwrap();
     assert_eq!(round_trip.order(), model.order());
-    assert_eq!(round_trip.ngrams().len(), model.ngrams().len());
+    assert_eq!(
+        round_trip.ngrams().unwrap().len(),
+        model.ngrams().unwrap().len()
+    );
 }
 
 #[test]
@@ -673,7 +677,10 @@ fn writes_and_loads_rust_binary_cache() {
     assert!(is_rust_binary(&path).unwrap());
     let loaded = Model::load(&path).unwrap();
     assert_eq!(loaded.order(), model.order());
-    assert_eq!(loaded.ngrams().len(), model.ngrams().len());
+    assert_eq!(
+        loaded.ngrams().unwrap().len(),
+        model.ngrams().unwrap().len()
+    );
     assert_eq!(
         loaded.vocabulary().index("<unk>"),
         model.vocabulary().index("<unk>")
@@ -1361,8 +1368,150 @@ fn binary_models_refuse_conversion() {
         Err(KenlmError::UnsupportedBinaryLayout(_))
     ));
     assert!(binary.write_kenlm_probing_binary(&output).is_err());
-    assert!(binary.write_arpa(Vec::new()).is_err());
     assert!(!output.exists());
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Writes `model` as every kind of trie, with vocabulary strings.
+fn write_all_tries(model: &Model, directory: &Path) -> Vec<std::path::PathBuf> {
+    let paths = ["trie", "quant", "array", "quant-array"].map(|name| directory.join(name));
+    model.write_kenlm_trie_binary(&paths[0]).unwrap();
+    model
+        .write_kenlm_quant_trie_binary(&paths[1], 8, 8)
+        .unwrap();
+    model.write_kenlm_array_trie_binary(&paths[2], 32).unwrap();
+    model
+        .write_kenlm_quant_array_trie_binary(&paths[3], 8, 8, 32)
+        .unwrap();
+    paths.to_vec()
+}
+
+/// Sentences with n-grams of `lm/test.arpa`, also those without their context.
+const SCORED: [&str; 6] = [
+    "looking on a little more loin",
+    "also would consider higher looking",
+    "to look a",
+    "<unk> however <unk>",
+    "the rest of it",
+    "zzz qqq",
+];
+
+#[test]
+fn tries_list_the_ngrams_of_their_arpa_file() {
+    let directory = test_directory("trie-ngrams");
+    for arpa in ["../../lm/test.arpa", "../../lm/test_nounk.arpa"] {
+        let model = Model::load(arpa).unwrap();
+        let expected = model.ngrams().unwrap();
+        for path in write_all_tries(&model, &directory) {
+            let trie = Model::load(&path).unwrap();
+            let entries = trie.ngrams().unwrap();
+            let exact = path.ends_with("trie") || path.ends_with("array");
+            let by_words = entries
+                .iter()
+                .map(|entry| (entry.words.clone(), entry))
+                .collect::<std::collections::HashMap<_, _>>();
+            let backoff = |entry: &NGramEntry| entry.backoff.unwrap_or(0.0);
+            for expected in &expected {
+                let entry = by_words[&expected.words];
+                if exact {
+                    assert!((entry.log_prob - expected.log_prob).abs() < 1e-6);
+                    assert!((backoff(entry) - backoff(expected)).abs() < 1e-6);
+                }
+            }
+            // The others are `<unk>`, which binary files add, and the missing
+            // contexts of n-grams, which do not back off.
+            let known = expected
+                .iter()
+                .map(|entry| &entry.words)
+                .collect::<std::collections::HashSet<_>>();
+            for entry in entries.iter().filter(|entry| !known.contains(&entry.words)) {
+                assert!(entry.words == ["<unk>"] || backoff(entry) == 0.0);
+            }
+            for sentence in SCORED {
+                let left = trie.score_sentence(sentence, true, true);
+                let right = model.score_sentence(sentence, true, true);
+                let tolerance = if exact { 1e-4 } else { 0.5 };
+                assert!(
+                    (left - right).abs() < tolerance,
+                    "{sentence}: {left} {right}"
+                );
+            }
+
+            // The ARPA file of the trie scores like the trie, also when quantized.
+            let mut arpa_text = Vec::new();
+            trie.write_arpa(&mut arpa_text).unwrap();
+            let written = directory.join("written.arpa");
+            fs::write(&written, &arpa_text).unwrap();
+            let reloaded = Model::load(&written).unwrap();
+            for sentence in SCORED {
+                let left = trie.score_sentence(sentence, true, true);
+                let right = reloaded.score_sentence(sentence, true, true);
+                assert!((left - right).abs() < 1e-4, "{sentence}: {left} {right}");
+            }
+        }
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn binary_files_keep_ngrams_whose_context_is_missing() {
+    let directory = test_directory("missing-contexts");
+    let arpa = "../../lm/test.arpa";
+    let model = Model::load(arpa).unwrap();
+    let mut paths = write_all_tries(&model, &directory)[..1].to_vec();
+    paths.push(directory.join("array"));
+    model.write_kenlm_array_trie_binary(&paths[1], 32).unwrap();
+    for (name, format) in [
+        ("probing", BinaryFormat::Probing { multiplier: 1.5 }),
+        (
+            "converted-trie",
+            BinaryFormat::Trie {
+                quantization: None,
+                pointer_bits: None,
+            },
+        ),
+    ] {
+        let path = directory.join(name);
+        convert_model(arpa, &path, format, true, &Config::default()).unwrap();
+        paths.push(path);
+    }
+    paths.push(directory.join("rest"));
+    model.write_kenlm_rest_probing_binary(&paths[4]).unwrap();
+    for path in &paths {
+        let binary = Model::load(path).unwrap();
+        for sentence in SCORED {
+            let left = binary.score_sentence(sentence, true, true);
+            let right = model.score_sentence(sentence, true, true);
+            assert!(
+                (left - right).abs() < 1e-4,
+                "{}: {sentence}: {left} {right}",
+                path.display()
+            );
+        }
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn binary_models_without_ngram_words_refuse_to_list_them() {
+    let directory = test_directory("no-ngram-words");
+    let model = Model::load("../../lm/test.arpa").unwrap();
+    let probing = directory.join("probing");
+    model.write_kenlm_probing_binary(&probing).unwrap();
+    assert!(matches!(
+        Model::load(&probing).unwrap().ngrams(),
+        Err(KenlmError::UnsupportedBinaryLayout(_))
+    ));
+    let bare = directory.join("bare");
+    model
+        .write_kenlm_trie_binary_with_options(&bare, false)
+        .unwrap();
+    let bare = Model::load(&bare).unwrap();
+    assert!(matches!(
+        bare.ngrams(),
+        Err(KenlmError::MissingBinaryVocabulary)
+    ));
+    assert!(bare.write_arpa(Vec::new()).is_err());
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -1481,15 +1630,16 @@ fn conversion_while_reading_gives_the_same_files() {
         fs::write(&arpa, &text).unwrap();
         assert!(!assert_conversions_agree(&directory, &arpa), "{text}");
     }
-    // Trigrams without the bigram that ends them fit into hash tables only.
+    // Trigrams without the bigram that ends them need it as a blank, which only
+    // a model can add. The fixtures have such too.
     let pruned = regular
         .replace("ngram 2=3", "ngram 2=2")
         .replace("-0.3\tb b\n", "");
     fs::write(&arpa, &pruned).unwrap();
-    assert!(assert_conversions_agree(&directory, &arpa));
+    assert!(!assert_conversions_agree(&directory, &arpa));
 
     for fixture in ["../../lm/test.arpa", "../../lm/test_nounk.arpa"] {
-        assert!(assert_conversions_agree(&directory, Path::new(fixture)));
+        assert!(!assert_conversions_agree(&directory, Path::new(fixture)));
     }
     fs::remove_dir_all(&directory).unwrap();
 }

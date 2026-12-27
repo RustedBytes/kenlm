@@ -24,6 +24,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The interpolation is linear: it averages probabilities. The `interpolate` tool of
 C++ KenLM is log-linear, so its models differ.
 
+Models may come from ARPA files, Rust caches or KenLM tries with vocabulary
+strings, which `build_binary` writes by default. KenLM hash tables (`probing`)
+hold hashes instead of the words of n-grams, so they cannot be interpolated.
+
 ## License
 
 LGPL-2.1-or-later, like KenLM itself.

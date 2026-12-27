@@ -273,6 +273,8 @@ pub(crate) struct TrieBinary {
     pub(crate) max_word: u32,
     pub(crate) middle: Vec<TrieTable>,
     pub(crate) longest: Option<TrieTable>,
+    /// Offset of the vocabulary strings, if the file has them.
+    pub(crate) strings: Option<usize>,
 }
 
 /// The records of one order in a trie. Each has a word, its values and, except

@@ -12,6 +12,7 @@ use crate::model::binary::types::{
 };
 use crate::model::error::{KenlmError, Result};
 use crate::model::io_util::{bitpack_try_get, murmur_hash64a};
+use crate::model::vocabulary::Vocabulary;
 
 impl TrieBinary {
     /// Works out the format of all records, which is the same for every lookup.
@@ -102,6 +103,9 @@ impl TrieBinary {
             max_word: u32::try_from(counts[0]).unwrap_or(u32::MAX),
             middle,
             longest,
+            strings: metadata
+                .has_vocabulary
+                .then_some(layout.vocab_string_offset),
             bytes,
         })
     }
@@ -136,6 +140,19 @@ impl TrieBinary {
         let Some((index, position)) = find_word(records, table, word, node, self.max_word)? else {
             return Ok(None);
         };
+        self.middle_values(table, records, index, position)
+            .map(Some)
+    }
+
+    /// Reads the probability, backoff and children of the record at `index`,
+    /// which starts at bit `position` of `records`.
+    fn middle_values(
+        &self,
+        table: &TrieTable,
+        records: &[u8],
+        index: u64,
+        position: usize,
+    ) -> Result<(f32, f32, TrieNodeRange)> {
         let values = position + table.word_bits;
         let (prob, backoff, next) = match table.values {
             TrieValues::Plain => (
@@ -168,7 +185,7 @@ impl TrieBinary {
             children.begin |= begin << table.next_bits;
             children.end |= end << table.next_bits;
         }
-        Ok(Some((prob, backoff, children)))
+        Ok((prob, backoff, children))
     }
 
     fn longest(&self, word: u32, node: TrieNodeRange) -> Result<Option<f32>> {
@@ -179,6 +196,10 @@ impl TrieBinary {
         let Some((_, position)) = find_word(records, table, word, node, self.max_word)? else {
             return Ok(None);
         };
+        self.longest_prob(table, records, position).map(Some)
+    }
+
+    fn longest_prob(&self, table: &TrieTable, records: &[u8], position: usize) -> Result<f32> {
         let values = position + table.word_bits;
         match table.values {
             TrieValues::Plain => read_non_positive_float31(records, values),
@@ -186,7 +207,89 @@ impl TrieBinary {
                 prob_bits, probs, ..
             } => self.quantized(probs, read_bits(records, values, prob_bits)?),
         }
-        .map(Some)
+    }
+
+    /// The words of the vocabulary strings by id, which `vocab` gives.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file has no vocabulary strings or they do not match the
+    /// vocabulary.
+    pub(crate) fn words(&self, vocab: &Vocabulary) -> Result<Vec<String>> {
+        let offset = self.strings.ok_or(KenlmError::MissingBinaryVocabulary)?;
+        let strings = self
+            .bytes
+            .get(offset..)
+            .ok_or(KenlmError::InvalidBinaryHeader)?;
+        let mut words = vec![None; self.max_word as usize];
+        for string in strings.split(|byte| *byte == 0).take(words.len()) {
+            let word = std::str::from_utf8(string).map_err(|_| KenlmError::InvalidBinaryHeader)?;
+            let slot = vocab
+                .index(word)
+                .and_then(|id| words.get_mut(id as usize))
+                .ok_or(KenlmError::InvalidBinaryHeader)?;
+            *slot = Some(word.to_owned());
+        }
+        words
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(KenlmError::InvalidBinaryHeader)
+    }
+
+    /// Calls `visit` with every n-gram of the trie, as word ids from the last
+    /// word back to the first, with its probability and, below the highest
+    /// order, its backoff. Children follow their parent.
+    pub(crate) fn walk(
+        &self,
+        mut visit: impl FnMut(&[u32], f32, Option<f32>) -> Result<()>,
+    ) -> Result<()> {
+        let mut context = Vec::with_capacity(self.middle.len() + 2);
+        for word in 0..self.max_word {
+            let (prob, backoff, children) =
+                self.unigram(word).ok_or(KenlmError::InvalidBinaryHeader)?;
+            context.push(word);
+            visit(&context, prob, self.longest.is_some().then_some(backoff))?;
+            self.walk_children(0, children, &mut context, &mut visit)?;
+            context.pop();
+        }
+        Ok(())
+    }
+
+    /// Visits the children of the n-gram `context`, which are in the middle
+    /// table `level`, or in the longest table after the middle ones.
+    fn walk_children(
+        &self,
+        level: usize,
+        node: TrieNodeRange,
+        context: &mut Vec<u32>,
+        visit: &mut impl FnMut(&[u32], f32, Option<f32>) -> Result<()>,
+    ) -> Result<()> {
+        if node.begin > node.end {
+            return Err(KenlmError::InvalidBinaryHeader);
+        }
+        let (table, is_longest) = match self.middle.get(level) {
+            Some(table) => (table, false),
+            None => match &self.longest {
+                Some(table) => (table, true),
+                None => return Ok(()),
+            },
+        };
+        let records = self.slice(&table.records)?;
+        for index in node.begin..node.end {
+            let position = record_position(table, index)?;
+            let word = read_bits(records, position, table.word_bits)? as u32;
+            context.push(word);
+            if is_longest {
+                visit(context, self.longest_prob(table, records, position)?, None)?;
+            } else {
+                let (prob, backoff, children) =
+                    self.middle_values(table, records, index, position)?;
+                visit(context, prob, Some(backoff))?;
+                self.walk_children(level + 1, children, context, visit)?;
+            }
+            context.pop();
+        }
+        Ok(())
     }
 
     fn quantized(&self, table: usize, index: u64) -> Result<f32> {
@@ -263,14 +366,19 @@ fn find_word(
         u64::from(word),
         u64::from(max_word),
         |index| {
-            // Indexes come from the file, so the product may overflow.
-            let position = usize::try_from(index)
-                .ok()
-                .and_then(|index| index.checked_mul(table.record_bits))
-                .ok_or(KenlmError::InvalidBinaryHeader)?;
+            let position = record_position(table, index)?;
             Ok((read_bits(records, position, table.word_bits)?, position))
         },
     )
+}
+
+/// Returns the position in bits of the record at `index`.
+fn record_position(table: &TrieTable, index: u64) -> Result<usize> {
+    // Indexes come from the file, so the product may overflow.
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_mul(table.record_bits))
+        .ok_or(KenlmError::InvalidBinaryHeader)
 }
 
 /// Returns the high bits of the pointers of a record and the one after it. The

@@ -299,7 +299,7 @@ fn inspect_build_binary_input(program: &str, path: &str) -> i32 {
                 println!(
                     "rust binary cache: order={} ngrams={}",
                     model.order(),
-                    model.ngrams().len()
+                    model.ngrams().map_or(0, |ngrams| ngrams.len())
                 );
                 return 0;
             }
@@ -369,7 +369,7 @@ fn inspect_build_binary_input(program: &str, path: &str) -> i32 {
                 println!(
                     "arpa model: order={} ngrams={}",
                     model.order(),
-                    model.ngrams().len()
+                    model.ngrams().map_or(0, |ngrams| ngrams.len())
                 );
                 0
             }

@@ -154,10 +154,10 @@ impl Model {
     ///
     /// # Errors
     ///
-    /// Fails if writing fails or the model comes from a KenLM binary file.
+    /// Fails if writing fails or the model cannot list its n-grams, as
+    /// [`ngrams`](Self::ngrams) says.
     pub fn write_arpa<W: Write>(&self, mut writer: W) -> Result<()> {
-        self.require_entries()?;
-        write_arpa_entries(self.order, self.ngrams().iter(), &mut writer)
+        write_arpa_entries(self.order, self.ngrams()?.iter(), &mut writer)
     }
 }
 
