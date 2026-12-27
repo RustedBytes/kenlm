@@ -74,7 +74,7 @@ impl Model {
                 self.order
             )));
         }
-        let entries = self.ngrams();
+        let entries = self.ngrams()?;
         write_model_file(path, |file| {
             let mut writer = ChecksumWriter {
                 inner: file,

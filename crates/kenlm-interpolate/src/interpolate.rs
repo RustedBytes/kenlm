@@ -68,6 +68,9 @@ pub enum InterpolateError {
         /// What is wrong.
         message: String,
     },
+    /// A model cannot list its n-grams.
+    #[error("cannot read the n-grams of a model: {0}")]
+    Model(#[from] kenlm_core::KenlmError),
     /// An intermediate file does not contain a valid model.
     #[error("failed to convert intermediate model {path} to ARPA model: {message}")]
     IntermediateModelConversion {
@@ -260,12 +263,13 @@ fn heldout_token_probabilities(models: &[Model], heldout: &[String]) -> Vec<Vec<
 /// probability 0 there, without backing off, so this works best for models with
 /// similar n-grams.
 ///
-/// The models must come from ARPA files or Rust caches, because KenLM binary
-/// files hold no n-grams.
+/// The models must come from ARPA files, Rust caches or KenLM tries with
+/// vocabulary strings, because KenLM hash tables hold no n-grams.
 ///
 /// # Errors
 ///
-/// Fails if there are no models or the weights are invalid.
+/// Fails if there are no models, the weights are invalid or a model cannot
+/// list its n-grams.
 pub fn linear_interpolate(models: &[Model], weights: &[f64]) -> Result<Vec<NGramEntry>> {
     if models.is_empty() {
         return Err(InterpolateError::EmptyModels);
@@ -282,7 +286,7 @@ pub fn linear_interpolate(models: &[Model], weights: &[f64]) -> Result<Vec<NGram
     );
     let mut by_ngram = BTreeMap::<Vec<String>, f64>::new();
     for (model, weight) in models.iter().zip(normalized.iter().copied()) {
-        for entry in model.ngrams() {
+        for entry in model.ngrams()? {
             let probability = 10_f64.powf(f64::from(entry.log_prob));
             *by_ngram.entry(entry.words).or_insert(0.0) += weight * probability;
         }

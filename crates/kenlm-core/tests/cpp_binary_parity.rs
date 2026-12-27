@@ -634,6 +634,7 @@ fn write_lower_order_models(arpa_path: &Path, prefix: &Path) -> Vec<PathBuf> {
         .map(|order| {
             let entries = model
                 .ngrams()
+                .unwrap()
                 .into_iter()
                 .filter(|entry| entry.words.len() <= order)
                 .map(|mut entry| {

@@ -273,7 +273,14 @@ fn filter(program: &str, options: &FilterArgs) -> i32 {
     if phrase_mode {
         let phrases = kenlm_filter::parse_phrase_vocab(&vocab_text);
         if mode == FilterMode::Multiple {
-            let outputs = kenlm_filter::filter_arpa_phrase_multiple(&model, &phrases, context_only);
+            let outputs =
+                match kenlm_filter::filter_arpa_phrase_multiple(&model, &phrases, context_only) {
+                    Ok(outputs) => outputs,
+                    Err(err) => {
+                        eprintln!("{program}: failed to filter model {model_path}: {err}");
+                        return 1;
+                    }
+                };
             for (idx, entries) in outputs.iter().enumerate() {
                 let path = format!("{out_path}{idx}");
                 let mut out = match fs::File::create(&path) {

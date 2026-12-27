@@ -27,6 +27,7 @@ use crate::model::binary::types::{
 };
 use crate::model::config::{Config, LoadMethod};
 use crate::model::convert::{BinaryFormat, convert_model};
+use crate::model::entry::NGramEntry;
 use crate::model::error::KenlmError;
 use crate::model::io_util::{bitpack_get, bitpack_set, murmur_hash64a};
 use crate::model::language_model::Model;
@@ -149,7 +150,7 @@ fn loads_fixture_arpa() {
     assert!(model.vocabulary().contains("<unk>"));
     assert_eq!(model.vocabulary().index("<unk>"), Some(0));
     assert_eq!(model.vocabulary().index(","), Some(1));
-    assert_eq!(model.ngrams().len(), 105);
+    assert_eq!(model.ngrams().unwrap().len(), 105);
 }
 
 #[test]
@@ -636,7 +637,10 @@ fn writes_parseable_arpa() {
     model.write_arpa(&mut bytes).unwrap();
     let round_trip = Model::from_arpa_reader(BufReader::new(bytes.as_slice())).unwrap();
     assert_eq!(round_trip.order(), model.order());
-    assert_eq!(round_trip.ngrams().len(), model.ngrams().len());
+    assert_eq!(
+        round_trip.ngrams().unwrap().len(),
+        model.ngrams().unwrap().len()
+    );
 }
 
 #[test]
@@ -673,7 +677,10 @@ fn writes_and_loads_rust_binary_cache() {
     assert!(is_rust_binary(&path).unwrap());
     let loaded = Model::load(&path).unwrap();
     assert_eq!(loaded.order(), model.order());
-    assert_eq!(loaded.ngrams().len(), model.ngrams().len());
+    assert_eq!(
+        loaded.ngrams().unwrap().len(),
+        model.ngrams().unwrap().len()
+    );
     assert_eq!(
         loaded.vocabulary().index("<unk>"),
         model.vocabulary().index("<unk>")
@@ -1361,8 +1368,98 @@ fn binary_models_refuse_conversion() {
         Err(KenlmError::UnsupportedBinaryLayout(_))
     ));
     assert!(binary.write_kenlm_probing_binary(&output).is_err());
-    assert!(binary.write_arpa(Vec::new()).is_err());
     assert!(!output.exists());
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Writes `model` as every kind of trie, with vocabulary strings.
+fn write_all_tries(model: &Model, directory: &Path) -> Vec<std::path::PathBuf> {
+    let paths = ["trie", "quant", "array", "quant-array"].map(|name| directory.join(name));
+    model.write_kenlm_trie_binary(&paths[0]).unwrap();
+    model
+        .write_kenlm_quant_trie_binary(&paths[1], 8, 8)
+        .unwrap();
+    model.write_kenlm_array_trie_binary(&paths[2], 32).unwrap();
+    model
+        .write_kenlm_quant_array_trie_binary(&paths[3], 8, 8, 32)
+        .unwrap();
+    paths.to_vec()
+}
+
+#[test]
+fn tries_list_the_ngrams_of_their_arpa_file() {
+    let directory = test_directory("trie-ngrams");
+    for arpa in ["../../lm/test.arpa", "../../lm/test_nounk.arpa"] {
+        let model = Model::load(arpa).unwrap();
+        // Tries keep n-grams under their suffix, so they drop those without one,
+        // which the fixtures have on purpose.
+        let all = model.ngrams().unwrap();
+        let known = all
+            .iter()
+            .map(|entry| entry.words.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let expected = all
+            .into_iter()
+            .filter(|entry| {
+                (1..entry.words.len()).all(|start| known.contains(&entry.words[start..]))
+            })
+            .collect::<Vec<_>>();
+        for path in write_all_tries(&model, &directory) {
+            let trie = Model::load(&path).unwrap();
+            let mut entries = trie.ngrams().unwrap();
+            // Binary files add `<unk>` to models that lack it.
+            entries.retain(|entry| entry.words != ["<unk>"] || known.contains(&entry.words));
+            let words = |entries: &[NGramEntry]| {
+                entries
+                    .iter()
+                    .map(|entry| entry.words.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(words(&entries), words(&expected), "{}", path.display());
+            if path.ends_with("trie") || path.ends_with("array") {
+                for (entry, expected) in entries.iter().zip(&expected) {
+                    assert!((entry.log_prob - expected.log_prob).abs() < 1e-6);
+                    let backoff = |entry: &NGramEntry| entry.backoff.unwrap_or(0.0);
+                    assert!((backoff(entry) - backoff(expected)).abs() < 1e-6);
+                }
+            }
+
+            // The ARPA file of the trie scores like the trie, also when quantized.
+            let mut arpa_text = Vec::new();
+            trie.write_arpa(&mut arpa_text).unwrap();
+            let written = directory.join("written.arpa");
+            fs::write(&written, &arpa_text).unwrap();
+            let reloaded = Model::load(&written).unwrap();
+            for sentence in ["looking on a little more loin", "the rest of it", "zzz qqq"] {
+                let left = trie.score_sentence(sentence, true, true);
+                let right = reloaded.score_sentence(sentence, true, true);
+                assert!((left - right).abs() < 1e-4, "{sentence}: {left} {right}");
+            }
+        }
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn binary_models_without_ngram_words_refuse_to_list_them() {
+    let directory = test_directory("no-ngram-words");
+    let model = Model::load("../../lm/test.arpa").unwrap();
+    let probing = directory.join("probing");
+    model.write_kenlm_probing_binary(&probing).unwrap();
+    assert!(matches!(
+        Model::load(&probing).unwrap().ngrams(),
+        Err(KenlmError::UnsupportedBinaryLayout(_))
+    ));
+    let bare = directory.join("bare");
+    model
+        .write_kenlm_trie_binary_with_options(&bare, false)
+        .unwrap();
+    let bare = Model::load(&bare).unwrap();
+    assert!(matches!(
+        bare.ngrams(),
+        Err(KenlmError::MissingBinaryVocabulary)
+    ));
+    assert!(bare.write_arpa(Vec::new()).is_err());
     fs::remove_dir_all(&directory).unwrap();
 }
 
