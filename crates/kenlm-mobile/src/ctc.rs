@@ -69,15 +69,15 @@ impl Beam {
         next.prefix.last_label = Some(label);
         next.ends_in_blank = f32::NEG_INFINITY;
         next.ends_in_label = f32::NEG_INFINITY;
-        if labels.names[label] == labels.word_delimiter {
+        let (starts_word, text) = labels.split(label);
+        if starts_word {
             next.complete_word(model, config);
             if !next.prefix.text.is_empty() && !next.prefix.text.ends_with(' ') {
                 next.prefix.text.push(' ');
             }
-        } else {
-            next.prefix.text.push_str(labels.names[label]);
-            next.pending_word.push_str(labels.names[label]);
         }
+        next.prefix.text.push_str(text);
+        next.pending_word.push_str(text);
         next
     }
 }
@@ -85,6 +85,21 @@ impl Beam {
 pub(crate) struct Labels<'a> {
     pub(crate) names: &'a [&'a str],
     pub(crate) word_delimiter: &'a str,
+}
+
+impl Labels<'_> {
+    /// Whether `label` ends the current word, and the text it adds after that.
+    ///
+    /// The delimiter alone ends a word, as `|` does for letters. A label that
+    /// starts with the delimiter, as SentencePiece pieces such as `▁word` start
+    /// with `▁`, ends the current word and starts the next one with the rest.
+    fn split(&self, label: usize) -> (bool, &str) {
+        let name = self.names[label];
+        match name.strip_prefix(self.word_delimiter) {
+            Some(rest) if !self.word_delimiter.is_empty() || name.is_empty() => (true, rest),
+            _ => (false, name),
+        }
+    }
 }
 
 /// Beams of one time step, merged by prefix.
@@ -271,6 +286,71 @@ mod tests {
             *result.entry(text.join(" ")).or_insert(0.0) += probability;
         }
         result
+    }
+
+    /// SentencePiece-style pieces: `▁` starts a word.
+    const PIECES: Labels<'static> = Labels {
+        names: &["<blank>", "\u{2581}a", "b", "\u{2581}", "a"],
+        word_delimiter: "\u{2581}",
+    };
+
+    fn one_hot(labels: &[usize], width: usize) -> Vec<f32> {
+        labels
+            .iter()
+            .flat_map(|&label| (0..width).map(move |i| if i == label { 0.0 } else { -30.0 }))
+            .collect()
+    }
+
+    #[test]
+    fn labels_starting_with_the_delimiter_start_words() {
+        assert_eq!(PIECES.split(1), (true, "a"));
+        assert_eq!(PIECES.split(2), (false, "b"));
+        assert_eq!(PIECES.split(3), (true, ""));
+        // ▁a b ▁a ▁ a b: "ab", "a", "ab"
+        let emissions = one_hot(&[1, 2, 0, 1, 3, 4, 2], 5);
+        let best = decode(&model(), &emissions, &PIECES, &acoustic_only(4)).unwrap();
+        assert_eq!(best.text, "ab a ab");
+    }
+
+    #[test]
+    fn pieces_score_whole_words_with_the_model() {
+        // "▁a b" is the word "ab"; the same text spelt with letters and "|"
+        // must get the same language model score.
+        let pieces = decode(
+            &model(),
+            &one_hot(&[1, 2, 0, 1], 5),
+            &PIECES,
+            &acoustic_only(4),
+        )
+        .unwrap();
+        let letters = decode(
+            &model(),
+            &one_hot(&[1, 2, 3, 1], 4),
+            &LABELS,
+            &acoustic_only(4),
+        )
+        .unwrap();
+        assert_eq!(pieces.text, "ab a");
+        assert_eq!(letters.text, "ab a");
+        assert!((pieces.lm_score - letters.lm_score).abs() < 1e-5);
+        assert!(pieces.lm_score.is_finite());
+    }
+
+    #[test]
+    fn an_empty_label_adds_nothing() {
+        let labels = Labels {
+            names: &["<blank>", "\u{2581}a", ""],
+            word_delimiter: "\u{2581}",
+        };
+        assert_eq!(labels.split(2), (false, ""));
+        let best = decode(
+            &model(),
+            &one_hot(&[1, 2, 1], 3),
+            &labels,
+            &acoustic_only(4),
+        )
+        .unwrap();
+        assert_eq!(best.text, "a a");
     }
 
     #[test]

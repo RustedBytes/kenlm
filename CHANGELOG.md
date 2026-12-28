@@ -3,6 +3,14 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- The mobile CTC decoder takes SentencePiece and BPE pieces: a label that
+  starts with the word delimiter and is longer, such as `▁word` with the
+  delimiter `▁`, ends the previous word and starts a new one with the rest of
+  the label. Before, such labels were glued to the previous word and the
+  language model never saw a word boundary.
+
 ## [0.3.0] - 2026-12-27
 
 - `interpolate` and `linear_interpolate` read the n-grams of KenLM tries. They

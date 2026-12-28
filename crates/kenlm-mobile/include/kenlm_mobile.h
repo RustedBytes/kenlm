@@ -159,7 +159,10 @@ KenlmMobileCtcConfig kenlm_mobile_ctc_config_default(void);
  * @param labels Text of every label in the order of the acoustic model. Labels
  *     are joined without spaces to form words.
  * @param label_count Number of labels, including the blank.
- * @param word_delimiter The label that ends a word, such as "|".
+ * @param word_delimiter The label that ends a word, such as "|". A label that
+ *     starts with it and is longer, such as the SentencePiece piece "▁word"
+ *     with the delimiter "▁", ends the previous word and starts a new one with
+ *     the rest of the label. An empty label adds no text.
  * @param config Settings of the decoder.
  */
 KenlmMobileCtcResult kenlm_mobile_model_decode_ctc(

@@ -82,6 +82,11 @@ let result = try model.decodeCtc(
 print(result.text)
 ```
 
+For SentencePiece or BPE pieces, which mark the start of a word with a prefix
+such as `"▁"`, pass that prefix as `wordDelimiter`: a label that starts with it
+ends the previous word and starts a new one with the rest of the label. Pass
+`""` for labels the language model should not see, such as language tags.
+
 `emissions` must be a flat `[Float]` of log probabilities with shape:
 
 ```text
