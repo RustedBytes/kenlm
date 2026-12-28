@@ -15,6 +15,8 @@ data class CtcConfig(
     val wordInsertionScore: Float = 0.0f,
     val bos: Boolean = true,
     val eos: Boolean = true,
+    /** Labels less likely than this natural log probability are skipped, except the best of each step. */
+    val minLabelLogProb: Float = -10.0f,
 )
 
 data class CtcResult(
@@ -74,6 +76,7 @@ class KenlmModel(path: String) : Closeable {
             config.wordInsertionScore,
             config.bos,
             config.eos,
+            config.minLabelLogProb,
         )
         return CtcResult(
             text = values[0] as String,
@@ -163,6 +166,7 @@ internal object KenlmNative {
         wordInsertionScore: Float,
         bos: Boolean,
         eos: Boolean,
+        minLabelLogProb: Float,
     ): Array<Any>
     @JvmStatic
     external fun stateCreate(): Long

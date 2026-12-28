@@ -76,6 +76,13 @@ typedef struct KenlmMobileCtcConfig {
   bool bos;
   /** Whether to score the end of the sentence. Default: true. */
   bool eos;
+  /**
+   * Labels with a lower log probability are not tried at that time step,
+   * except the most likely label; the blank is always tried. Not NaN; -INFINITY
+   * tries every label. Large vocabularies, such as SentencePiece pieces, need
+   * this to decode in real time. Default: -10.
+   */
+  float min_label_log_prob;
 } KenlmMobileCtcConfig;
 
 /**

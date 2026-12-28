@@ -52,6 +52,7 @@ pub struct KenlmMobileCtcConfig {
     pub word_insertion_score: c_float,
     pub bos: bool,
     pub eos: bool,
+    pub min_label_log_prob: c_float,
 }
 
 impl Default for KenlmMobileCtcConfig {
@@ -63,6 +64,7 @@ impl Default for KenlmMobileCtcConfig {
             word_insertion_score: 0.0,
             bos: true,
             eos: true,
+            min_label_log_prob: -10.0,
         }
     }
 }
@@ -199,6 +201,9 @@ fn decode_ctc(
     }
     if !config.lm_weight.is_finite() || !config.word_insertion_score.is_finite() {
         return Err("CTC score weights must be finite".to_owned());
+    }
+    if config.min_label_log_prob.is_nan() {
+        return Err("min_label_log_prob must not be NaN".to_owned());
     }
 
     let length = time_steps

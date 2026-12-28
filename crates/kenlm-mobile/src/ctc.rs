@@ -147,6 +147,7 @@ pub(crate) fn decode(
         lm_score: 0.0,
     }];
     for row in emissions.chunks_exact(labels.names.len()) {
+        let likely = likely_labels(row, config);
         let mut candidates = Candidates::default();
         for beam in &beams {
             let acoustic_score = beam.acoustic_score();
@@ -160,10 +161,8 @@ pub(crate) fn decode(
             if let Some(last) = beam.prefix.last_label {
                 same.ends_in_label = log_add(same.ends_in_label, beam.ends_in_label + row[last]);
             }
-            for (label, log_prob) in row.iter().enumerate() {
-                if label == config.blank_index {
-                    continue;
-                }
+            for &label in &likely {
+                let log_prob = row[label];
                 let before = if beam.prefix.last_label == Some(label) {
                     beam.ends_in_blank
                 } else {
@@ -181,6 +180,26 @@ pub(crate) fn decode(
         beams.truncate(config.beam_width);
     }
     finish(model, beams, config)
+}
+
+/// Labels other than the blank worth adding at this time step: those with at
+/// least `min_label_log_prob`, and always the most likely one.
+///
+/// Trying every label of a large vocabulary for every beam makes the search
+/// slower than real time, though nearly all of them are hopeless.
+fn likely_labels(row: &[f32], config: &KenlmMobileCtcConfig) -> Vec<usize> {
+    let best = row
+        .iter()
+        .enumerate()
+        .filter(|&(label, _)| label != config.blank_index)
+        .max_by(|left, right| left.1.total_cmp(right.1))
+        .map(|(label, _)| label);
+    (0..row.len())
+        .filter(|&label| {
+            label != config.blank_index
+                && (row[label] >= config.min_label_log_prob || Some(label) == best)
+        })
+        .collect()
 }
 
 /// Completes the last words and picks the best transcript.
@@ -351,6 +370,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(best.text, "a a");
+    }
+
+    #[test]
+    fn prunes_unlikely_labels_but_keeps_the_best() {
+        let config = KenlmMobileCtcConfig {
+            min_label_log_prob: 0.25f32.ln(),
+            ..KenlmMobileCtcConfig::default()
+        };
+        let row = log_rows(&[[0.5, 0.3, 0.1, 0.1]]);
+        assert_eq!(likely_labels(&row, &config), vec![1]);
+        let row = log_rows(&[[0.8, 0.1, 0.06, 0.04]]);
+        assert_eq!(
+            likely_labels(&row, &config),
+            vec![1],
+            "the best label stays"
+        );
+        let all = KenlmMobileCtcConfig {
+            min_label_log_prob: f32::NEG_INFINITY,
+            ..config
+        };
+        assert_eq!(likely_labels(&row, &all), vec![1, 2, 3]);
     }
 
     #[test]
