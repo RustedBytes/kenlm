@@ -3,7 +3,7 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.4.0] - 2026-12-28
 
 - The mobile CTC decoder takes SentencePiece and BPE pieces: a label that
   starts with the word delimiter and is longer, such as `▁word` with the
@@ -68,6 +68,7 @@ First release, on crates.io and GitHub.
   Android libraries.
 - Command-line tools `lmplz`, `build_binary`, `query` and others.
 
+[0.4.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.4.0
 [0.3.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.3.0
 [0.2.0]: https://github.com/RustedBytes/kenlm/releases/tag/v0.2.0
 [0.1.1]: https://github.com/RustedBytes/kenlm/releases/tag/v0.1.1
