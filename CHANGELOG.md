@@ -3,6 +3,21 @@
 All crates of the workspace share one version and follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- The mobile CTC decoder takes SentencePiece and BPE pieces: a label that
+  starts with the word delimiter and is longer, such as `▁word` with the
+  delimiter `▁`, ends the previous word and starts a new one with the rest of
+  the label. Before, such labels were glued to the previous word and the
+  language model never saw a word boundary.
+- The mobile CTC decoder skips labels whose log probability at a time step is
+  below the new `min_label_log_prob` setting (default -10), except the most
+  likely one. Trying all 1804 labels of a SentencePiece model for every beam
+  was slower than real time; on 300 clips it is now about 500 times faster
+  with the same transcripts. `KenlmMobileCtcConfig` has a new last field, so
+  C callers must be rebuilt; Kotlin's `CtcConfig` and Swift's
+  `KenLMCtcConfig` have a new parameter with that default.
+
 ## [0.3.0] - 2026-12-27
 
 - `interpolate` and `linear_interpolate` read the n-grams of KenLM tries. They

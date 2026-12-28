@@ -13,6 +13,8 @@ public struct KenLMCtcConfig: Equatable {
     public var wordInsertionScore: Float
     public var bos: Bool
     public var eos: Bool
+    /// Labels less likely than this natural log probability are skipped, except the best of each step.
+    public var minLabelLogProb: Float
 
     public init(
         blankIndex: Int = 0,
@@ -20,7 +22,8 @@ public struct KenLMCtcConfig: Equatable {
         lmWeight: Float = 0.5,
         wordInsertionScore: Float = 0.0,
         bos: Bool = true,
-        eos: Bool = true
+        eos: Bool = true,
+        minLabelLogProb: Float = -10.0
     ) {
         self.blankIndex = blankIndex
         self.beamWidth = beamWidth
@@ -28,6 +31,7 @@ public struct KenLMCtcConfig: Equatable {
         self.wordInsertionScore = wordInsertionScore
         self.bos = bos
         self.eos = eos
+        self.minLabelLogProb = minLabelLogProb
     }
 
     fileprivate var native: KenlmMobileCtcConfig {
@@ -37,7 +41,8 @@ public struct KenLMCtcConfig: Equatable {
             lm_weight: lmWeight,
             word_insertion_score: wordInsertionScore,
             bos: bos,
-            eos: eos)
+            eos: eos,
+            min_label_log_prob: minLabelLogProb)
     }
 }
 

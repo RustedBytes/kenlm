@@ -160,7 +160,9 @@ For Android, build the `cdylib` for your Android ABIs and package it as
 
 The mobile bindings also include a CTC beam-search helper for ASR outputs. Pass
 a flat `time_steps * labels.len()` matrix of log probabilities, the model's CTC
-label strings, the blank index, and the word delimiter label. The decoder
+label strings, the blank index, and the word delimiter label. For
+SentencePiece or BPE pieces, pass the word-start marker such as `▁` as the
+delimiter: a label that starts with it begins a new word. The decoder
 performs CTC prefix beam search, which adds up all alignments of a transcript,
 and shallow-fusion scoring with KenLM when a word
 delimiter completes a word; tune `lm_weight`, `word_insertion_score`, and

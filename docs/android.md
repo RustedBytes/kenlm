@@ -100,3 +100,15 @@ val labels = arrayOf("<blank>", "a", "b", "c", "|")
 ```
 
 `wordDelimiter` is the label that marks word boundaries, commonly `"|"` or `" "`.
+
+Models with SentencePiece or BPE pieces mark the start of a word inside the
+pieces instead, such as `"▁word"`. Pass that marker as `wordDelimiter`: a label
+that starts with it ends the previous word and starts a new one with the rest
+of the label. Labels the language model should not see, such as language tags,
+can be passed as `""`; the text of the labels must match the words of the
+language model (case, punctuation).
+
+```kotlin
+val labels = arrayOf("<pad>", "▁при", "віт", "▁", "!")
+model.decodeCtc(logProbs, frameCount, labels, wordDelimiter = "▁")
+```

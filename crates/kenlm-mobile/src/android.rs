@@ -379,6 +379,7 @@ pub extern "system" fn Java_com_rustedbytes_kenlm_KenlmNative_decodeCtc(
     word_insertion_score: jfloat,
     bos: jboolean,
     eos: jboolean,
+    min_label_log_prob: jfloat,
 ) -> jobjectArray {
     with_env(&mut env, ptr::null_mut(), |env| {
         let emission_len = match emissions.len(env) {
@@ -415,6 +416,7 @@ pub extern "system" fn Java_com_rustedbytes_kenlm_KenlmNative_decodeCtc(
             word_insertion_score,
             bos,
             eos,
+            min_label_log_prob,
         };
         unsafe {
             let Some(model) = model_ref(env, handle) else {
